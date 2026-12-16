@@ -7,3 +7,4 @@ One line per task. Entries older than 7 days are removed; compress to a summary 
 - 2026-12-16: Plan 001-dex-price-spread: alloy 2.8 + U512 math, verified factory/token addresses, CLI/config contracts.
 - 2026-12-16: Tasks 001-dex-price-spread: 32 tasks (setup 3, foundational 4, US1 12, US2 5, US3 4, polish 4), test-first.
 - 2026-12-16: MVP 001 done (T001–T019): dex-spread --once works; live run validated by user locally.
+- 2026-12-16: Research docs/research/2026-12-dex-bridge-landscape.md: top DEXes (Uniswap, Aero, PancakeSwap), DEX cross-chain swaps use external bridges (Across/Relay/Hyperlane), bridge picks per route. Volume/TVL from search extracts only.
