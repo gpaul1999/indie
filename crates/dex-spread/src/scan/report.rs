@@ -141,7 +141,12 @@ pub fn render_terminal(report: &ScanReport, top: usize) -> String {
                     .map_or("?".into(), |b| group_thousands(&b.to_string()));
                 out += &format!(
                     "  {}: ok · block {block} · {} tokens · {} candidates · {} pools found · {} read · {} assets priced",
-                    c.name, c.tokens, c.candidates, c.pools_found, c.pools_read, c.assets_priced
+                    c.name,
+                    count(c.tokens),
+                    count(c.candidates),
+                    count(c.pools_found),
+                    count(c.pools_read),
+                    count(c.assets_priced)
                 );
                 if !c.dropped.is_empty() {
                     let dropped: Vec<String> =
@@ -173,6 +178,10 @@ pub fn render_terminal(report: &ScanReport, top: usize) -> String {
 }
 
 const SKIPPED_SHOWN: usize = 10;
+
+fn count(n: usize) -> String {
+    group_thousands(&n.to_string())
+}
 
 /// `2026-12-16T14:05:09Z`
 pub fn utc(t: Timestamp) -> String {

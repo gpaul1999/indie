@@ -11,3 +11,4 @@ One line per task. Entries older than 7 days are removed; compress to a summary 
 - 2026-12-16: Spec 002-multichain-spread-scanner (token-list universe, venue-pair deviations with TVL, terminal + CSV/JSON).
 - 2026-12-16: Plan 002: scan subcommand, embedded token lists (union-find via bridgeInfo), Multicall3 batching, pinned-block reads, bps thresholds, CSV/JSON.
 - 2026-12-16: Tasks 002: 33 tasks (setup 3, foundational 5, US1 13, US2 4, US3 4, polish 4), test-first.
+- 2026-12-16: 002 implemented (T001–T020, T022–T024, T026–T028, T030–T032): `dex-spread scan` with token-list assets, Multicall3 discovery + pinned reads, USD valuation, venue-pair deviations, terminal/CSV/JSON, options + validation (exit 2). 58 unit tests; end-to-end check on 2 local anvil chains with mock pools matched expected spreads exactly. Live V1–V9 pending user.

@@ -1,6 +1,6 @@
 //! Token universe from token lists, grouped into cross-chain assets (data-model.md "Token universe").
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 
 use alloy::primitives::Address;
 use anyhow::{Context, Result};
@@ -158,8 +158,8 @@ pub fn group_assets(
                 item: format!("{} on chain {}", t.symbol, t.chain_id),
                 reason: format!("decimals {} > 36", t.decimals),
             });
-        } else if !index.contains_key(&(t.chain_id, t.address)) {
-            index.insert((t.chain_id, t.address), nodes.len());
+        } else if let Entry::Vacant(slot) = index.entry((t.chain_id, t.address)) {
+            slot.insert(nodes.len());
             nodes.push(t);
         }
     }

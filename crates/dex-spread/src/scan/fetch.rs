@@ -202,7 +202,7 @@ async fn read_pools(
 }
 
 /// Run `calls` through Multicall3 `aggregate3` at `block`, `batch_size` calls per request, at most
-/// `IN_FLIGHT` requests at a time, each bounded by the timeout and retried once. Per-call failures
+/// `IN_FLIGHT` requests at a time, each bounded by the timeout and retried once after 1 s. Per-call failures
 /// (revert, undecodable return) come back as `None`; a request that fails twice fails the whole call.
 async fn multicall<D: SolCall + 'static>(
     provider: &DynProvider,
@@ -215,7 +215,11 @@ async fn multicall<D: SolCall + 'static>(
         stream::iter(calls.chunks(settings.batch_size.max(1)))
             .map(|chunk| async move {
                 let mut last = anyhow!("no attempt");
-                for _ in 0..2 {
+                for attempt in 0..2 {
+                    if attempt > 0 {
+                        // Back off once; public endpoints rate-limit bursts.
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
                     let builder = provider
                         .multicall()
                         .dynamic::<D>()

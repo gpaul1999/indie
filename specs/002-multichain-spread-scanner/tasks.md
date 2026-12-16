@@ -115,9 +115,9 @@ deviations, report writers, config validation) gets tests written and failing be
 
 ## Phase 6: Polish & Cross-Cutting Concerns
 
-- [ ] T030 [P] Add a "Scanner" section to `README.md` (create if missing): purpose, `dex-spread scan` examples, output files, env overrides, links to contracts/
-- [ ] T031 [P] Update `CLAUDE.md` Structure/module status for `src/scan/` and add a line to `DEVLOG.md`
-- [ ] T032 Run quality gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`; fix all findings
+- [X] T030 [P] Add a "Scanner" section to `README.md` (create if missing): purpose, `dex-spread scan` examples, output files, env overrides, links to contracts/
+- [X] T031 [P] Update `CLAUDE.md` Structure/module status for `src/scan/` and add a line to `DEVLOG.md`
+- [X] T032 Run quality gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`; fix all findings
 - [ ] T033 Re-run the full quickstart.md V1–V9 on the final build and update `specs/002-multichain-spread-scanner/checklists/validation.md`
 
 ---

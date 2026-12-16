@@ -80,13 +80,30 @@ and each new session starts with full context in under a minute.
 # Project memory
 
 ## Stack
-- **Language: Rust** (stable toolchain, Cargo). Project not yet scaffolded with `cargo init`.
+- **Language: Rust** (stable toolchain, edition 2024), Cargo workspace (`crates/*`). alloy 2.8 (no signers), tokio, clap, comfy-table, csv, serde_json, jiff.
 - Base rules & skill catalog: https://github.com/gpaul1999/base-project-require-skills (guidelines above are copied from its `CLAUDE.md`).
 
 ## Structure
 - `.claude/skills/` — installed agent skills (committed, so every session has them).
 - `.specify/` — spec-kit templates, scripts and `memory/constitution.md`.
 - `.mcp.json` — project MCP servers (Playwright).
+- `crates/dex-spread/` — the only crate; binary `dex-spread` (read-only, no keys/signing — Constitution VI).
+  - `src/{config,dex,price,spread,format}.rs` — feature 001 monitor (`--once`); `dex.rs` holds the `sol!` bindings.
+  - `src/scan/` — feature 002 scanner (`scan` subcommand): `config` (scan.toml, validation, CLI overrides),
+    `tokens` (token lists → assets via union-find on bridgeInfo), `fetch` (Multicall3 discovery + pinned reads, RPC),
+    `valuation` (USD price/TVL, pool choice), `deviation` (venue pairs, filters, sort), `report` (table, CSV, JSON).
+  - `config/default.toml` (001), `config/scan.toml` (002), `data/tokenlists/` (vendored snapshots + SOURCES.md).
+- `specs/NNN-*/` — spec-kit artifacts per feature; `docs/research/` — research notes.
+- `README.md` — usage.
+
+## Module status
+- 001 dex-price-spread: MVP (US1, `--once`) done; US2 watch mode and US3 config validation not implemented.
+- 002 multichain-spread-scanner: all code tasks done (US1–US3); live-RPC validation (V1–V9) pending on the
+  user's machine — see `specs/002-multichain-spread-scanner/checklists/validation.md`.
+
+## Known issues
+- The cloud container's proxy blocks the public RPC hosts; live runs happen locally or with `RPC_URL_<CHAIN>`.
+- Public RPCs may rate-limit a full scan (7 chains × 4 requests in flight); lower `settings.batch_size` or use own RPC URLs.
 
 ## Skills & toolkits
 Follow the routing table in https://github.com/gpaul1999/base-project-require-skills/blob/main/skills/README.md (§0).
