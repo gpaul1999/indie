@@ -1,50 +1,80 @@
-# [PROJECT_NAME] Constitution
-<!-- Example: Spec Constitution, TaskFlow Constitution, etc. -->
+# Indie Constitution
 
 ## Core Principles
 
-### [PRINCIPLE_1_NAME]
-<!-- Example: I. Library-First -->
-[PRINCIPLE_1_DESCRIPTION]
-<!-- Example: Every feature starts as a standalone library; Libraries must be self-contained, independently testable, documented; Clear purpose required - no organizational-only libraries -->
+### I. Simplicity First
+Every change MUST be the minimum code that solves the stated problem.
+- No features, options or configurability beyond what the current spec asks for.
+- No abstractions (traits, generics, layers) for a single concrete use; introduce one only when a
+  second real use exists.
+- No error handling for scenarios that cannot occur.
 
-### [PRINCIPLE_2_NAME]
-<!-- Example: II. CLI Interface -->
-[PRINCIPLE_2_DESCRIPTION]
-<!-- Example: Every library exposes functionality via CLI; Text in/out protocol: stdin/args → stdout, errors → stderr; Support JSON + human-readable formats -->
+Rationale: speculative code is the most common source of bloat and bugs in agent-written code.
 
-### [PRINCIPLE_3_NAME]
-<!-- Example: III. Test-First (NON-NEGOTIABLE) -->
-[PRINCIPLE_3_DESCRIPTION]
-<!-- Example: TDD mandatory: Tests written → User approved → Tests fail → Then implement; Red-Green-Refactor cycle strictly enforced -->
+### II. Test-First for Core Logic (NON-NEGOTIABLE)
+Pure logic — price math, decimal normalization, spread calculation, config parsing — MUST have
+tests written before the implementation, and those tests MUST fail before they pass.
+- `cargo test` MUST pass on every commit.
+- Network I/O (RPC calls) is kept at the edges so core logic is testable without a network.
 
-### [PRINCIPLE_4_NAME]
-<!-- Example: IV. Integration Testing -->
-[PRINCIPLE_4_DESCRIPTION]
-<!-- Example: Focus areas requiring integration tests: New library contract tests, Contract changes, Inter-service communication, Shared schemas -->
+Rationale: price and spread numbers are only useful if they are provably correct.
 
-### [PRINCIPLE_5_NAME]
-<!-- Example: V. Observability, VI. Versioning & Breaking Changes, VII. Simplicity -->
-[PRINCIPLE_5_DESCRIPTION]
-<!-- Example: Text I/O ensures debuggability; Structured logging required; Or: MAJOR.MINOR.BUILD format; Or: Start simple, YAGNI principles -->
+### III. Surgical Changes
+Every changed line MUST trace directly to the task at hand.
+- Do not reformat, refactor or "improve" unrelated code.
+- Remove only the dead code your own change created; mention other dead code instead of deleting it.
 
-## [SECTION_2_NAME]
-<!-- Example: Additional Constraints, Security Requirements, Performance Standards, etc. -->
+Rationale: small, focused diffs are reviewable and keep regressions traceable.
 
-[SECTION_2_CONTENT]
-<!-- Example: Technology stack requirements, compliance standards, deployment policies, etc. -->
+### IV. Exact Financial Math
+Prices MUST be derived from raw on-chain values (e.g. Uniswap v3 `sqrtPriceX96`) using exact
+integer or fixed-point arithmetic (`U256` / big integers).
+- Token decimals MUST be applied explicitly from configuration or on-chain `decimals()`, never assumed.
+- Floating point (`f64`) is allowed only at the display boundary, never in core calculation.
+- Any rounding MUST be explicit and tested.
 
-## [SECTION_3_NAME]
-<!-- Example: Development Workflow, Review Process, Quality Gates, etc. -->
+Rationale: silent float rounding or wrong decimals produce plausible-looking but wrong spreads.
 
-[SECTION_3_CONTENT]
-<!-- Example: Code review requirements, testing gates, deployment approval process, etc. -->
+### V. Chain-Agnostic by Configuration
+All EVM chain access goes through `alloy`. Chains (RPC URL, chain ID), DEXes (factory / pool
+addresses, fee tiers) and tokens (address and decimals per chain) MUST be configuration, not code.
+- Adding a new EVM chain or token MUST NOT require code changes when it uses an already
+  supported DEX type.
+
+Rationale: the project is multichain by design; per-chain code paths do not scale.
+
+### VI. Read-Only Operation
+In the current phase the system MUST only read public data.
+- No private keys, seed phrases or wallet credentials anywhere in code, config or the repository.
+- No transaction signing or sending.
+- RPC URLs that embed API keys MUST come from environment variables, never committed files.
+
+Rationale: a price monitor has no need for funds access; excluding it removes a whole class of risk.
+
+## Technology & Tooling Constraints
+
+- Language: Rust (stable toolchain), organized as a Cargo workspace.
+- EVM access: `alloy`. Async runtime: `tokio`.
+- Formatting: `cargo fmt` MUST produce no diff.
+- Linting: `cargo clippy --all-targets -- -D warnings` MUST pass.
+- New dependencies MUST be justified in the feature plan; prefer well-maintained, widely used crates.
+
+## Development Workflow & Quality Gates
+
+- Features follow Spec Kit: `/speckit-specify` → `/speckit-plan` → `/speckit-tasks` →
+  `/speckit-implement`.
+- Before a change is considered done: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
+  and `cargo test` all pass.
+- Each completed task adds one line to `DEVLOG.md`.
 
 ## Governance
-<!-- Example: Constitution supersedes all other practices; Amendments require documentation, approval, migration plan -->
 
-[GOVERNANCE_RULES]
-<!-- Example: All PRs/reviews must verify compliance; Complexity must be justified; Use [GUIDANCE_FILE] for runtime development guidance -->
+This constitution supersedes other practices for this project; `CLAUDE.md` provides runtime
+guidance for agents and MUST stay consistent with it.
+- Amendments are made via `/speckit-constitution`, recorded with a version bump and a DEVLOG entry.
+- Versioning: MAJOR for removing or redefining a principle, MINOR for adding a principle or section
+  or materially expanding guidance, PATCH for clarifications and wording.
+- Every plan (`/speckit-plan`) MUST include a constitution check; any violation MUST be justified
+  in the plan's complexity tracking or the design changed.
 
-**Version**: [CONSTITUTION_VERSION] | **Ratified**: [RATIFICATION_DATE] | **Last Amended**: [LAST_AMENDED_DATE]
-<!-- Example: Version: 2.1.1 | Ratified: 2025-06-13 | Last Amended: 2025-07-16 -->
+**Version**: 1.0.0 | **Ratified**: 2026-12-16 | **Last Amended**: 2026-12-16
