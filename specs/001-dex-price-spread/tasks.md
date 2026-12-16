@@ -70,7 +70,7 @@ RPC code is not unit-tested; it is validated by quickstart.md scenarios.
 - [X] T016 [US1] Implement async `read_price(provider, kind, pool, asset_decimals, quote_decimals) -> Result<UsdPrice>` in `crates/dex-spread/src/dex.rs` calling the kind-specific `slot0` then `price::sqrt_price_to_usd`
 - [X] T017 [US1] Test then implement `render(rows, summaries, header) -> String` in `crates/dex-spread/src/format.rs` with comfy-table per contracts/cli.md: columns Asset / Venue / Token / Price (USD) / Status, `▼ cheapest` / `▲ most expensive` markers, `—` + `unavailable: <reason>` / `no pool`, per-asset summary line; test compares output with colours disabled
 - [X] T018 [US1] Implement `--once` in `crates/dex-spread/src/main.rs`: clap `Args { once: bool }`, load default config + `apply_rpc_overrides(std::env::var)`, one HTTP provider per chain, for every asset × venue run discovery + read concurrently (`futures::future::join_all`) each wrapped in `tokio::time::timeout(Settings.timeout_secs)` (data-model.md `Settings.timeout_secs`), map `Ok(None)` → `NoPool`, errors/timeouts → `Unavailable { reason }`, print `render(...)` with header `Updated <HH:MM:SS UTC>`, exit 0
-- [ ] T019 [US1] Run quickstart.md V1–V3 (requires outbound access to RPC hosts); record results in `specs/001-dex-price-spread/checklists/validation.md`
+- [X] T019 [US1] Run quickstart.md V1–V3 (requires outbound access to RPC hosts); record results in `specs/001-dex-price-spread/checklists/validation.md`
 
 **Checkpoint**: User Story 1 is the MVP — fully usable on its own
 
