@@ -5,3 +5,4 @@ One line per task. Entries older than 7 days are removed; compress to a summary 
 - 2026-12-16: Imported skills from gpaul1999/base-project-require-skills into the repo: spec-kit v1.5.1 (`specify init --integration claude`), mattpocock toolkit @ 8b78b53 (from upstream; fork gpaul1999/skills unreachable), playwright-e2e skill + MCP `@playwright/mcp@0.0.77` (`.mcp.json`). CLAUDE.md = base guidelines + Rust stack + routing block.
 - 2026-12-16: Constitution v1.0.0 (6 principles: simplicity, test-first, surgical, exact math, chain-agnostic config, read-only). Spec 001-dex-price-spread (DEX spread monitor CLI, 4 EVM chains).
 - 2026-12-16: Plan 001-dex-price-spread: alloy 2.8 + U512 math, verified factory/token addresses, CLI/config contracts.
+- 2026-12-16: Tasks 001-dex-price-spread: 32 tasks (setup 3, foundational 4, US1 12, US2 5, US3 4, polish 4), test-first.
