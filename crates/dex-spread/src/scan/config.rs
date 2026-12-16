@@ -90,7 +90,11 @@ mod tests {
         assert_eq!(c.venues.len(), 11);
         assert!(c.chains["bnb"].stables.iter().all(|s| s.decimals == 18));
         assert_eq!(c.chains["polygon"].chain_id, 137);
-        let pancake = c.venues.iter().filter(|v| v.kind == DexKind::PancakeV3).count();
+        let pancake = c
+            .venues
+            .iter()
+            .filter(|v| v.kind == DexKind::PancakeV3)
+            .count();
         assert_eq!(pancake, 4);
         assert_eq!(c.settings.min_spread_bps, 50);
         assert_eq!(c.settings.top, 30);
@@ -107,7 +111,9 @@ mod tests {
     fn rpc_override_replaces_only_matching_chain() {
         let mut c = ScanConfig::default_config();
         let eth = c.chains["ethereum"].rpc_url.clone();
-        c.apply_rpc_overrides(|k| (k == "RPC_URL_POLYGON").then(|| "http://localhost:1".to_string()));
+        c.apply_rpc_overrides(|k| {
+            (k == "RPC_URL_POLYGON").then(|| "http://localhost:1".to_string())
+        });
         assert_eq!(c.chains["polygon"].rpc_url, "http://localhost:1");
         assert_eq!(c.chains["ethereum"].rpc_url, eth);
     }

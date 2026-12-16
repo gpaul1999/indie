@@ -40,7 +40,7 @@ enum Command {
 async fn main() -> Result<()> {
     let args = Args::parse();
     if let Some(Command::Scan) = args.command {
-        anyhow::bail!("scan is not implemented yet");
+        std::process::exit(run_scan().await);
     }
     if !args.once {
         eprintln!("watch mode is not implemented yet (User Story 2); running once");
@@ -158,4 +158,25 @@ fn header() -> String {
         secs / 60 % 60,
         secs % 60
     )
+}
+
+/// `dex-spread scan` (contracts/cli-scan.md); returns the process exit code.
+async fn run_scan() -> i32 {
+    let mut config = scan::config::ScanConfig::default_config();
+    config.apply_rpc_overrides(|key| std::env::var(key).ok());
+    let lists = scan::tokens::embedded_lists();
+    let report = scan::run(&config, &lists).await;
+    print!(
+        "{}",
+        scan::report::render_terminal(&report, report.settings.top)
+    );
+    if !report
+        .chains
+        .iter()
+        .any(|c| c.status == scan::report::ChainStatus::Ok)
+    {
+        eprintln!("error: no chain could be scanned");
+        return 1;
+    }
+    0
 }
