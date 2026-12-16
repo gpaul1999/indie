@@ -81,12 +81,12 @@ deviations, report writers, config validation) gets tests written and failing be
 
 ### Tests for User Story 2 (write first, must fail) ⚠️
 
-- [ ] T022 [P] [US2] Unit tests in `crates/dex-spread/src/scan/report.rs`: `write_csv(report, impl Write)` emits the header and columns of contracts/output.md in order, `spread_pct` with 4 decimals derived exactly from `spread_bp100`, prices with 18 decimals, TVL with 2 decimals, RFC 4180 quoting of a symbol containing a comma; `write_json(report, impl Write)` produces the contracts/output.md structure with decimal values as strings; `unique_path(dir, started_at, ext)` returns `scan-YYYYMMDDTHHMMSSZ.<ext>` and appends `-2`, `-3` when taken (temp dir)
+- [X] T022 [P] [US2] Unit tests in `crates/dex-spread/src/scan/report.rs`: `write_csv(report, impl Write)` emits the header and columns of contracts/output.md in order, `spread_pct` with 4 decimals derived exactly from `spread_bp100`, prices with 18 decimals, TVL with 2 decimals, RFC 4180 quoting of a symbol containing a comma; `write_json(report, impl Write)` produces the contracts/output.md structure with decimal values as strings; `unique_path(dir, started_at, ext)` returns `scan-YYYYMMDDTHHMMSSZ.<ext>` and appends `-2`, `-3` when taken (temp dir)
 
 ### Implementation for User Story 2
 
-- [ ] T023 [US2] Implement `write_csv`, `write_json`, `unique_path` in `crates/dex-spread/src/scan/report.rs` (crates `csv`, `serde_json`, `jiff`) until T022 passes
-- [ ] T024 [US2] In `crates/dex-spread/src/scan/mod.rs` and `crates/dex-spread/src/main.rs`: record `started_at`/`finished_at` (jiff UTC), settings, token-list names/versions, per-chain blocks, coverage and all venue prices into the ScanReport (data-model.md ScanReport); create data-model.md `ScanSettings.out_dir` if missing, write CSV and JSON, print both paths last; exit 1 if writing fails
+- [X] T023 [US2] Implement `write_csv`, `write_json`, `unique_path` in `crates/dex-spread/src/scan/report.rs` (crates `csv`, `serde_json`, `jiff`) until T022 passes
+- [X] T024 [US2] In `crates/dex-spread/src/scan/mod.rs` and `crates/dex-spread/src/main.rs`: record `started_at`/`finished_at` (jiff UTC), settings, token-list names/versions, per-chain blocks, coverage and all venue prices into the ScanReport (data-model.md ScanReport); create data-model.md `ScanSettings.out_dir` if missing, write CSV and JSON, print both paths last; exit 1 if writing fails
 - [ ] T025 [US2] Run quickstart.md V5–V6 and append results to `specs/002-multichain-spread-scanner/checklists/validation.md`
 
 **Checkpoint**: US1 + US2 work

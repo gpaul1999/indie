@@ -6,7 +6,10 @@ mod scan;
 mod spread;
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::BufWriter;
 use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alloy::providers::{DynProvider, Provider, ProviderBuilder};
@@ -170,6 +173,13 @@ async fn run_scan() -> i32 {
         "{}",
         scan::report::render_terminal(&report, report.settings.top)
     );
+    match write_scan_files(&report) {
+        Ok((csv, json)) => println!("Saved {} and {}", csv.display(), json.display()),
+        Err(e) => {
+            eprintln!("error: cannot write output files: {e:#}");
+            return 1;
+        }
+    }
     if !report
         .chains
         .iter()
@@ -179,4 +189,19 @@ async fn run_scan() -> i32 {
         return 1;
     }
     0
+}
+
+/// Write the CSV and JSON files of a scan into `out_dir` (created if missing); never overwrites.
+fn write_scan_files(report: &scan::report::ScanReport) -> Result<(PathBuf, PathBuf)> {
+    let dir = &report.settings.out_dir;
+    std::fs::create_dir_all(dir).with_context(|| format!("{}", dir.display()))?;
+    let (csv, json) = scan::report::unique_paths(dir, report.started_at);
+    let create = |path: &PathBuf| {
+        File::create_new(path)
+            .map(BufWriter::new)
+            .with_context(|| format!("{}", path.display()))
+    };
+    scan::report::write_csv(report, create(&csv)?)?;
+    scan::report::write_json(report, create(&json)?)?;
+    Ok((csv, json))
 }

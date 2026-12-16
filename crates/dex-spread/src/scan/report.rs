@@ -1,10 +1,13 @@
 //! Scan report: terminal table and coverage (contracts/cli-scan.md), CSV/JSON files (contracts/output.md).
 
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use alloy::primitives::U256;
 use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use jiff::Timestamp;
+use serde_json::json;
 
 use super::config::ScanSettings;
 use super::deviation::Deviation;
@@ -217,6 +220,169 @@ pub fn format_usd_adaptive(value: UsdPrice) -> String {
     )
 }
 
+/// One row per reported deviation, columns of contracts/output.md.
+pub fn write_csv(report: &ScanReport, out: impl Write) -> anyhow::Result<()> {
+    let mut w = csv::Writer::from_writer(out);
+    w.write_record([
+        "rank",
+        "asset",
+        "type",
+        "spread_pct",
+        "suspect",
+        "low_chain",
+        "low_dex",
+        "low_fee_bps",
+        "low_pair",
+        "low_pool",
+        "low_price_usd",
+        "low_tvl_usd",
+        "high_chain",
+        "high_dex",
+        "high_fee_bps",
+        "high_pair",
+        "high_pool",
+        "high_price_usd",
+        "high_tvl_usd",
+        "low_block",
+        "high_block",
+    ])?;
+    for (i, d) in report.deviations.iter().enumerate() {
+        let side = |v: &VenuePrice| {
+            [
+                v.chain_name.clone(),
+                v.dex.clone(),
+                (v.fee / 100).to_string(),
+                v.pair.clone(),
+                v.pool.to_string(),
+                usd_exact(v.price_usd),
+                usd_cents(v.tvl_usd),
+            ]
+        };
+        let mut record = vec![
+            (i + 1).to_string(),
+            d.low.asset_label.clone(),
+            d.kind.as_str().to_string(),
+            spread_pct(d.spread_bp100),
+            d.suspect.to_string(),
+        ];
+        record.extend(side(&d.low));
+        record.extend(side(&d.high));
+        record.push(d.low.block.to_string());
+        record.push(d.high.block.to_string());
+        w.write_record(&record)?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+/// The JSON document of contracts/output.md; decimal values are strings.
+pub fn write_json(report: &ScanReport, mut out: impl Write) -> anyhow::Result<()> {
+    let venue = |v: &VenuePrice| {
+        json!({
+            "asset": v.asset_label,
+            "chain": v.chain_key,
+            "dex": v.dex,
+            "fee_bps": v.fee / 100,
+            "pair": v.pair,
+            "pool": v.pool.to_string(),
+            "price_usd": usd_exact(v.price_usd),
+            "tvl_usd": usd_cents(v.tvl_usd),
+            "block": v.block,
+        })
+    };
+    let s = &report.settings;
+    let doc = json!({
+        "started_at": utc(report.started_at),
+        "finished_at": utc(report.finished_at),
+        "settings": {
+            "min_tvl_usd": s.min_tvl_usd,
+            "min_spread_bps": s.min_spread_bps,
+            "suspect_spread_bps": s.suspect_spread_bps,
+            "top": s.top,
+            "chains": report.chains.iter().map(|c| &c.key).collect::<Vec<_>>(),
+        },
+        "token_lists": report.token_lists.iter()
+            .map(|(name, version)| json!({ "name": name, "version": version }))
+            .collect::<Vec<_>>(),
+        "chains": report.chains.iter().map(|c| {
+            let (status, reason) = match &c.status {
+                ChainStatus::Ok => ("ok", None),
+                ChainStatus::Skipped(r) => ("skipped", Some(r)),
+            };
+            json!({
+                "key": c.key,
+                "name": c.name,
+                "status": status,
+                "reason": reason,
+                "block": c.block,
+                "coverage": {
+                    "tokens": c.tokens,
+                    "candidates": c.candidates,
+                    "pools_found": c.pools_found,
+                    "pools_read": c.pools_read,
+                    "assets_priced": c.assets_priced,
+                    "dropped": c.dropped,
+                },
+            })
+        }).collect::<Vec<_>>(),
+        "skipped": report.skipped.iter()
+            .map(|k| json!({ "item": k.item, "reason": k.reason }))
+            .collect::<Vec<_>>(),
+        "venue_prices": report.venue_prices.iter().map(venue).collect::<Vec<_>>(),
+        "deviations": report.deviations.iter().enumerate().map(|(i, d)| json!({
+            "rank": i + 1,
+            "asset": d.low.asset_label,
+            "type": d.kind.as_str(),
+            "spread_pct": spread_pct(d.spread_bp100),
+            "suspect": d.suspect,
+            "low": venue(&d.low),
+            "high": venue(&d.high),
+        })).collect::<Vec<_>>(),
+    });
+    serde_json::to_writer_pretty(&mut out, &doc)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+/// `<dir>/scan-YYYYMMDDTHHMMSSZ.csv` and `.json`, with `-2`, `-3`… appended until neither exists.
+pub fn unique_paths(dir: &Path, started_at: Timestamp) -> (PathBuf, PathBuf) {
+    let base = format!("scan-{}", started_at.strftime("%Y%m%dT%H%M%SZ"));
+    (1..)
+        .map(|n| {
+            let stem = if n == 1 {
+                base.clone()
+            } else {
+                format!("{base}-{n}")
+            };
+            (
+                dir.join(format!("{stem}.csv")),
+                dir.join(format!("{stem}.json")),
+            )
+        })
+        .find(|(csv, json)| !csv.exists() && !json.exists())
+        .expect("an unused name exists")
+}
+
+/// USD ×10^18 → `"1.012000000000000000"` (exact, 18 decimals).
+fn usd_exact(value: UsdPrice) -> String {
+    let unit = U256::from(10u8).pow(U256::from(18u8));
+    format!("{}.{:0>18}", value / unit, (value % unit).to_string())
+}
+
+/// USD ×10^18 → `"2000000.00"`, rounded half-up to cents, no separators.
+fn usd_cents(value: UsdPrice) -> String {
+    let cent = U256::from(10u8).pow(U256::from(16u8));
+    let cents = (value + cent / U256::from(2u8)) / cent;
+    let hundred = U256::from(100u8);
+    format!("{}.{:0>2}", cents / hundred, (cents % hundred).to_string())
+}
+
+/// percent × 10^4 → `"1.2000"` (exact).
+fn spread_pct(bp100: U256) -> String {
+    let unit = U256::from(10_000u64);
+    format!("{}.{:0>4}", bp100 / unit, (bp100 % unit).to_string())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use alloy::primitives::Address;
@@ -406,5 +572,90 @@ pub(crate) mod tests {
             "0.000000000000000001"
         );
         assert_eq!(format_usd_adaptive(U256::ZERO), "0.00");
+    }
+
+    #[test]
+    fn csv_columns_values_and_quoting() {
+        let mut buf = Vec::new();
+        write_csv(&sample_report(), &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "rank,asset,type,spread_pct,suspect,low_chain,low_dex,low_fee_bps,low_pair,low_pool,low_price_usd,low_tvl_usd,high_chain,high_dex,high_fee_bps,high_pair,high_pool,high_price_usd,high_tvl_usd,low_block,high_block"
+        );
+        let pool = Address::with_last_byte(1).to_string();
+        assert_eq!(
+            lines[1],
+            format!(
+                "1,\"FOO, Inc\",cross-chain,100.0000,true,Base,PancakeSwap v3,25,ARB/USDC,{pool},0.500000000000000000,60000.00,BNB Chain,PancakeSwap v3,25,ARB/USDC,{pool},1.000000000000000000,60000.00,100,100"
+            )
+        );
+        assert_eq!(
+            lines[2],
+            format!(
+                "2,ARB,cross-chain,1.2000,false,Arbitrum,Uniswap v3,5,ARB/USDC,{pool},1.000000000000000000,2000000.00,Ethereum,Uniswap v3,30,ARB/WETH,{pool},1.012000000000000000,400000.00,100,200"
+            )
+        );
+        assert_eq!(lines.len(), 3);
+    }
+
+    #[test]
+    fn json_structure_with_decimal_strings() {
+        let mut buf = Vec::new();
+        write_json(&sample_report(), &mut buf).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(v["started_at"], "2026-12-16T14:05:09Z");
+        assert_eq!(v["finished_at"], "2026-12-16T14:06:40Z");
+        assert_eq!(v["settings"]["min_tvl_usd"], 50000);
+        assert_eq!(v["settings"]["min_spread_bps"], 50);
+        assert_eq!(v["settings"]["suspect_spread_bps"], 5000);
+        assert_eq!(v["settings"]["chains"][1], "bnb");
+        assert_eq!(v["token_lists"][0]["name"], "Uniswap Labs Default");
+        assert_eq!(v["token_lists"][0]["version"], "23.0.0");
+        assert_eq!(v["chains"][0]["key"], "arbitrum");
+        assert_eq!(v["chains"][0]["status"], "ok");
+        assert_eq!(v["chains"][0]["block"], 412_345_678);
+        assert_eq!(v["chains"][0]["coverage"]["candidates"], 812);
+        assert_eq!(v["chains"][0]["coverage"]["dropped"]["call failed"], 3);
+        assert_eq!(v["chains"][1]["status"], "skipped");
+        assert_eq!(v["chains"][1]["reason"], "timeout");
+        assert_eq!(v["skipped"][0]["reason"], "decimals 40 > 36");
+        assert_eq!(v["venue_prices"].as_array().unwrap().len(), 2);
+        let vp = &v["venue_prices"][1];
+        assert_eq!(vp["chain"], "ethereum");
+        assert_eq!(vp["dex"], "Uniswap v3");
+        assert_eq!(vp["fee_bps"], 30);
+        assert_eq!(vp["pair"], "ARB/WETH");
+        assert_eq!(vp["price_usd"], "1.012000000000000000");
+        assert_eq!(vp["tvl_usd"], "400000.00");
+        let d = &v["deviations"][1];
+        assert_eq!(d["rank"], 2);
+        assert_eq!(d["asset"], "ARB");
+        assert_eq!(d["type"], "cross-chain");
+        assert_eq!(d["spread_pct"], "1.2000");
+        assert_eq!(d["suspect"], false);
+        assert_eq!(d["low"]["chain"], "arbitrum");
+        assert_eq!(d["high"]["block"], 200);
+    }
+
+    #[test]
+    fn unique_paths_never_reuse_a_name() {
+        let dir = std::env::temp_dir().join(format!("dex-spread-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t: Timestamp = "2026-12-16T14:05:09Z".parse().unwrap();
+        let (csv, json) = unique_paths(&dir, t);
+        assert_eq!(csv, dir.join("scan-20261216T140509Z.csv"));
+        assert_eq!(json, dir.join("scan-20261216T140509Z.json"));
+        std::fs::write(&json, "").unwrap();
+        let (csv2, json2) = unique_paths(&dir, t);
+        assert_eq!(csv2, dir.join("scan-20261216T140509Z-2.csv"));
+        assert_eq!(json2, dir.join("scan-20261216T140509Z-2.json"));
+        std::fs::write(&csv2, "").unwrap();
+        assert_eq!(
+            unique_paths(&dir, t).0,
+            dir.join("scan-20261216T140509Z-3.csv")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
