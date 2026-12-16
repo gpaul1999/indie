@@ -1,0 +1,149 @@
+# Built-in configuration for `dex-spread scan`.
+# Addresses verified in specs/002-multichain-spread-scanner/research.md (R2, R3, R8).
+# Override any chain's endpoint with RPC_URL_<CHAIN KEY>, e.g. RPC_URL_POLYGON.
+
+[settings]
+min_tvl_usd = 50000
+min_spread_bps = 50          # 0.5 %
+suspect_spread_bps = 5000    # 50 %
+top = 30
+out_dir = "scans"
+batch_size = 300
+request_timeout_secs = 20
+
+[chains.ethereum]
+name = "Ethereum"
+chain_id = 1
+rpc_url = "https://ethereum-rpc.publicnode.com"
+wrapped_native = { symbol = "WETH", address = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", decimals = 18 }
+stables = [
+  { symbol = "USDC", address = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", decimals = 6 },
+  { symbol = "USDT", address = "0xdAC17F958D2ee523a2206206994597C13D831ec7", decimals = 6 },
+]
+
+[chains.arbitrum]
+name = "Arbitrum"
+chain_id = 42161
+rpc_url = "https://arbitrum-one-rpc.publicnode.com"
+wrapped_native = { symbol = "WETH", address = "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", decimals = 18 }
+stables = [
+  { symbol = "USDC", address = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", decimals = 6 },
+]
+
+[chains.base]
+name = "Base"
+chain_id = 8453
+rpc_url = "https://base-rpc.publicnode.com"
+wrapped_native = { symbol = "WETH", address = "0x4200000000000000000000000000000000000006", decimals = 18 }
+stables = [
+  { symbol = "USDC", address = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", decimals = 6 },
+  { symbol = "USDT", address = "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2", decimals = 6 },
+]
+
+[chains.bnb]
+name = "BNB Chain"
+chain_id = 56
+rpc_url = "https://bsc-rpc.publicnode.com"
+wrapped_native = { symbol = "WBNB", address = "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", decimals = 18 }
+stables = [
+  { symbol = "USDT", address = "0x55d398326f99059fF775485246999027B3197955", decimals = 18 },
+  { symbol = "USDC", address = "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", decimals = 18 },
+]
+
+[chains.optimism]
+name = "Optimism"
+chain_id = 10
+rpc_url = "https://optimism-rpc.publicnode.com"
+wrapped_native = { symbol = "WETH", address = "0x4200000000000000000000000000000000000006", decimals = 18 }
+stables = [
+  { symbol = "USDC", address = "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", decimals = 6 },
+  { symbol = "USDT", address = "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58", decimals = 6 },
+]
+
+[chains.polygon]
+name = "Polygon"
+chain_id = 137
+rpc_url = "https://polygon-bor-rpc.publicnode.com"
+wrapped_native = { symbol = "WPOL", address = "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270", decimals = 18 }
+stables = [
+  { symbol = "USDC", address = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", decimals = 6 },
+  { symbol = "USDT", address = "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", decimals = 6 },
+]
+
+[chains.avalanche]
+name = "Avalanche"
+chain_id = 43114
+rpc_url = "https://avalanche-c-chain-rpc.publicnode.com"
+wrapped_native = { symbol = "WAVAX", address = "0xB31f66AA3C1e785363F0875A1B74E27b85FD66c7", decimals = 18 }
+stables = [
+  { symbol = "USDC", address = "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E", decimals = 6 },
+  { symbol = "USDT", address = "0x9702230A8Ea53601f5cD2dc00fDBc13d4dF4A8c7", decimals = 6 },
+]
+
+# --- Uniswap v3 ---
+[[venues]]
+name = "Uniswap v3"
+kind = "uniswap_v3"
+chain = "ethereum"
+factory = "0x1F98431c8aD98523631AE4a59f267346ea31F984"
+
+[[venues]]
+name = "Uniswap v3"
+kind = "uniswap_v3"
+chain = "arbitrum"
+factory = "0x1F98431c8aD98523631AE4a59f267346ea31F984"
+
+[[venues]]
+name = "Uniswap v3"
+kind = "uniswap_v3"
+chain = "base"
+factory = "0x33128a8fC17869897dcE68Ed026d694621f6FDfD"
+
+[[venues]]
+name = "Uniswap v3"
+kind = "uniswap_v3"
+chain = "bnb"
+factory = "0xdB1d10011AD0Ff90774D0C6Bb92e5C5c8b4461F7"
+
+[[venues]]
+name = "Uniswap v3"
+kind = "uniswap_v3"
+chain = "optimism"
+factory = "0x1F98431c8aD98523631AE4a59f267346ea31F984"
+
+[[venues]]
+name = "Uniswap v3"
+kind = "uniswap_v3"
+chain = "polygon"
+factory = "0x1F98431c8aD98523631AE4a59f267346ea31F984"
+
+[[venues]]
+name = "Uniswap v3"
+kind = "uniswap_v3"
+chain = "avalanche"
+factory = "0x740b1c1de25031C31FF4fC9A62f554A55cdC1baD"
+
+# --- PancakeSwap v3 (same factory on all four chains) ---
+[[venues]]
+name = "PancakeSwap v3"
+kind = "pancake_v3"
+chain = "ethereum"
+factory = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
+
+[[venues]]
+name = "PancakeSwap v3"
+kind = "pancake_v3"
+chain = "arbitrum"
+factory = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
+
+[[venues]]
+name = "PancakeSwap v3"
+kind = "pancake_v3"
+chain = "base"
+factory = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
+
+[[venues]]
+name = "PancakeSwap v3"
+kind = "pancake_v3"
+chain = "bnb"
+factory = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"

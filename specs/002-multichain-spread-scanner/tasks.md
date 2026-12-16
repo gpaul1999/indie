@@ -24,9 +24,9 @@ deviations, report writers, config validation) gets tests written and failing be
 
 ## Phase 1: Setup
 
-- [ ] T001 Add `serde_json = "1"`, `csv = "1.4"`, `jiff = "1.1"` to `crates/dex-spread/Cargo.toml` (research.md R7); verify `cargo build`
-- [ ] T002 [P] Vendor token-list snapshots into `crates/dex-spread/data/tokenlists/` (`uniswap-default.tokenlist.json` from `@uniswap/default-token-list` 23.0.0; `pancakeswap-extended.json`, `pancakeswap-eth-default.json`, `pancakeswap-arbitrum-default.json`, `pancakeswap-base-default.json` from `pancakeswap/token-list` @ `2630b51`) and write `crates/dex-spread/data/tokenlists/SOURCES.md` with source, version, commit and sha256 of each file (research.md R1)
-- [ ] T003 [P] Add `/scans` to `.gitignore`
+- [X] T001 Add `serde_json = "1"`, `csv = "1.4"`, `jiff = "1.1"` to `crates/dex-spread/Cargo.toml` (research.md R7); verify `cargo build`
+- [X] T002 [P] Vendor token-list snapshots into `crates/dex-spread/data/tokenlists/` (`uniswap-default.tokenlist.json` from `@uniswap/default-token-list` 23.0.0; `pancakeswap-extended.json`, `pancakeswap-eth-default.json`, `pancakeswap-arbitrum-default.json`, `pancakeswap-base-default.json` from `pancakeswap/token-list` @ `2630b51`) and write `crates/dex-spread/data/tokenlists/SOURCES.md` with source, version, commit and sha256 of each file (research.md R1)
+- [X] T003 [P] Add `/scans` to `.gitignore`
 
 ---
 
@@ -34,11 +34,11 @@ deviations, report writers, config validation) gets tests written and failing be
 
 **⚠️ CRITICAL**: No user story work can begin until this phase is complete
 
-- [ ] T004 Create `crates/dex-spread/src/scan/config.rs` with serde types `ScanConfig { settings, chains: BTreeMap<String, ScanChain>, venues: Vec<Venue> }`, `ScanSettings`, `ScanChain` (`#[serde(deny_unknown_fields)]`), reusing 001's `config::Token`, `config::Venue`, `config::DexKind`; defaults for data-model.md `ScanSettings.min_tvl_usd`, `ScanSettings.min_spread_bps`, `ScanSettings.suspect_spread_bps`, `ScanSettings.top`, `ScanSettings.out_dir`, `ScanSettings.batch_size`, `ScanSettings.request_timeout_secs`; integer types exactly as data-model.md (no floats)
-- [ ] T005 [P] Write `crates/dex-spread/config/scan.toml` per contracts/scan-config.md: 7 chains (name, chain_id, rpc_url, wrapped_native, stables) from research.md R2 and R8, 11 venues from research.md R3, settings defaults
-- [ ] T006 Test then implement `ScanConfig::from_toml`, `ScanConfig::default_config()` (embeds `config/scan.toml` via `include_str!`) and `ScanConfig::apply_rpc_overrides(env)` (same `RPC_URL_<KEY>` rule as 001, data-model.md `ScanChain.rpc_url`) in `crates/dex-spread/src/scan/config.rs`; test: default parses to 7 chains, 11 venues, BNB stables have 18 decimals
-- [ ] T007 [P] Add `IERC20.balanceOf(address) returns (uint256)` to the `sol!` block in `crates/dex-spread/src/dex.rs` (no other change to 001 code)
-- [ ] T008 Create `crates/dex-spread/src/scan/mod.rs` declaring submodules `config`, `tokens`, `valuation`, `deviation`, `report`, `fetch`; in `crates/dex-spread/src/main.rs` add an optional clap subcommand `scan` (no flags yet) alongside the existing `--once` flag so that `dex-spread --once` behaves exactly as before (FR-016)
+- [X] T004 Create `crates/dex-spread/src/scan/config.rs` with serde types `ScanConfig { settings, chains: BTreeMap<String, ScanChain>, venues: Vec<Venue> }`, `ScanSettings`, `ScanChain` (`#[serde(deny_unknown_fields)]`), reusing 001's `config::Token`, `config::Venue`, `config::DexKind`; defaults for data-model.md `ScanSettings.min_tvl_usd`, `ScanSettings.min_spread_bps`, `ScanSettings.suspect_spread_bps`, `ScanSettings.top`, `ScanSettings.out_dir`, `ScanSettings.batch_size`, `ScanSettings.request_timeout_secs`; integer types exactly as data-model.md (no floats)
+- [X] T005 [P] Write `crates/dex-spread/config/scan.toml` per contracts/scan-config.md: 7 chains (name, chain_id, rpc_url, wrapped_native, stables) from research.md R2 and R8, 11 venues from research.md R3, settings defaults
+- [X] T006 Test then implement `ScanConfig::from_toml`, `ScanConfig::default_config()` (embeds `config/scan.toml` via `include_str!`) and `ScanConfig::apply_rpc_overrides(env)` (same `RPC_URL_<KEY>` rule as 001, data-model.md `ScanChain.rpc_url`) in `crates/dex-spread/src/scan/config.rs`; test: default parses to 7 chains, 11 venues, BNB stables have 18 decimals
+- [X] T007 [P] Add `IERC20.balanceOf(address) returns (uint256)` to the `sol!` block in `crates/dex-spread/src/dex.rs` (no other change to 001 code)
+- [X] T008 Create `crates/dex-spread/src/scan/mod.rs` declaring submodules `config`, `tokens`, `valuation`, `deviation`, `report`, `fetch`; in `crates/dex-spread/src/main.rs` add an optional clap subcommand `scan` (no flags yet) alongside the existing `--once` flag so that `dex-spread --once` behaves exactly as before (FR-016)
 
 **Checkpoint**: `cargo test` green; `dex-spread --once` unchanged; `dex-spread scan` parses
 

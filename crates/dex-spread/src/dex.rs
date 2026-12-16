@@ -23,6 +23,11 @@ sol! {
         function liquidity() external view returns (uint128);
     }
 
+    #[sol(rpc)]
+    interface IERC20 {
+        function balanceOf(address account) external view returns (uint256);
+    }
+
     // Same as Uniswap except feeProtocol is uint32.
     #[sol(rpc)]
     interface IPancakeV3Pool {

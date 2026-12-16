@@ -2,6 +2,7 @@ mod config;
 mod dex;
 mod format;
 mod price;
+mod scan;
 mod spread;
 
 use std::collections::BTreeMap;
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alloy::providers::{DynProvider, Provider, ProviderBuilder};
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use futures::future::join_all;
 
 use config::{Config, Token, Venue};
@@ -24,11 +25,23 @@ struct Args {
     /// Fetch once, print the table and exit.
     #[arg(long)]
     once: bool,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Scan token lists across chains and DEXes for price deviations.
+    Scan,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(Command::Scan) = args.command {
+        anyhow::bail!("scan is not implemented yet");
+    }
     if !args.once {
         eprintln!("watch mode is not implemented yet (User Story 2); running once");
     }
