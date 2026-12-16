@@ -1,6 +1,7 @@
 //! Scan configuration (specs/002 data-model.md "Configuration").
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -78,8 +79,187 @@ impl ScanConfig {
     }
 }
 
+/// CLI options of `dex-spread scan` that override the config (contracts/cli-scan.md).
+#[derive(Debug, Default, clap::Args)]
+pub struct ScanArgs {
+    /// Scan config TOML [default: built-in config/scan.toml]
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    /// Token list JSON (Token Lists format); repeatable; replaces the built-in lists
+    #[arg(long = "token-list", value_name = "PATH")]
+    pub token_list: Vec<PathBuf>,
+    /// Scan only these chain keys, comma-separated (e.g. ethereum,base)
+    #[arg(long, value_delimiter = ',', value_name = "KEYS")]
+    pub chains: Vec<String>,
+    /// Minimum pool TVL in whole USD on both sides [default: 50000]
+    #[arg(long, value_name = "USD")]
+    pub min_tvl_usd: Option<u64>,
+    /// Minimum spread in basis points, 50 = 0.5 % [default: 50]
+    #[arg(long, value_name = "BPS")]
+    pub min_spread_bps: Option<u32>,
+    /// Rows shown in the terminal; files always contain all rows [default: 30]
+    #[arg(long, value_name = "N")]
+    pub top: Option<usize>,
+    /// Output folder, created if missing [default: scans]
+    #[arg(long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
+}
+
+/// A config or option error naming the offending entry, e.g. `chains.polygon.stables[1].address`.
+#[derive(Debug, PartialEq)]
+pub struct ScanConfigError {
+    pub path: String,
+    pub message: String,
+}
+
+impl fmt::Display for ScanConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.path, self.message)
+    }
+}
+
+impl std::error::Error for ScanConfigError {}
+
+fn error(path: &str, message: &str) -> ScanConfigError {
+    ScanConfigError {
+        path: path.into(),
+        message: message.into(),
+    }
+}
+
+fn check(ok: bool, path: &str, message: &str) -> Result<(), ScanConfigError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(error(path, message))
+    }
+}
+
+impl ScanConfig {
+    /// Check the rules of data-model.md (ScanSettings, ScanChain, ScanVenue); the first violation is returned.
+    pub fn validate(&self) -> Result<(), ScanConfigError> {
+        let s = &self.settings;
+        check(
+            s.min_spread_bps >= 1,
+            "settings.min_spread_bps",
+            "must be ≥ 1",
+        )?;
+        check(
+            s.suspect_spread_bps > s.min_spread_bps,
+            "settings.suspect_spread_bps",
+            "must be greater than min_spread_bps",
+        )?;
+        check(s.top >= 1, "settings.top", "must be ≥ 1")?;
+        check(
+            (1..=1000).contains(&s.batch_size),
+            "settings.batch_size",
+            "must be between 1 and 1000",
+        )?;
+        check(
+            s.request_timeout_secs >= 1,
+            "settings.request_timeout_secs",
+            "must be ≥ 1",
+        )?;
+        check(
+            !s.out_dir.as_os_str().is_empty(),
+            "settings.out_dir",
+            "must not be empty",
+        )?;
+
+        check(
+            !self.chains.is_empty(),
+            "chains",
+            "at least one chain is required",
+        )?;
+        let mut ids: BTreeMap<u64, &str> = BTreeMap::new();
+        for (key, c) in &self.chains {
+            let path = |field: &str| format!("chains.{key}.{field}");
+            check(
+                !c.name.trim().is_empty(),
+                &path("name"),
+                "must not be empty",
+            )?;
+            check(c.chain_id > 0, &path("chain_id"), "must be > 0")?;
+            if let Some(other) = ids.insert(c.chain_id, key) {
+                return Err(error(
+                    &path("chain_id"),
+                    &format!("{} is also used by chains.{other}", c.chain_id),
+                ));
+            }
+            check(
+                !c.wrapped_native.address.is_zero(),
+                &path("wrapped_native.address"),
+                "must not be zero",
+            )?;
+            check(
+                !c.stables.is_empty(),
+                &path("stables"),
+                "at least one stablecoin is required",
+            )?;
+            for (i, t) in c.stables.iter().enumerate() {
+                let p = path(&format!("stables[{i}].address"));
+                check(!t.address.is_zero(), &p, "must not be zero")?;
+                check(
+                    t.address != c.wrapped_native.address,
+                    &p,
+                    "must differ from wrapped_native",
+                )?;
+            }
+        }
+        for (i, v) in self.venues.iter().enumerate() {
+            let path = |field: &str| format!("venues[{i}].{field}");
+            check(
+                !v.name.trim().is_empty(),
+                &path("name"),
+                "must not be empty",
+            )?;
+            check(
+                self.chains.contains_key(&v.chain),
+                &path("chain"),
+                &format!("unknown chain {:?}", v.chain),
+            )?;
+            check(!v.factory.is_zero(), &path("factory"), "must not be zero")?;
+        }
+        Ok(())
+    }
+
+    /// Apply CLI overrides; `--chains` keeps only those chains and their venues.
+    pub fn apply_overrides(&mut self, args: &ScanArgs) -> Result<(), ScanConfigError> {
+        let s = &mut self.settings;
+        if let Some(v) = args.min_tvl_usd {
+            s.min_tvl_usd = v;
+        }
+        if let Some(v) = args.min_spread_bps {
+            s.min_spread_bps = v;
+        }
+        if let Some(v) = args.top {
+            s.top = v;
+        }
+        if let Some(v) = &args.out {
+            s.out_dir = v.clone();
+        }
+        if !args.chains.is_empty() {
+            if let Some(unknown) = args.chains.iter().find(|k| !self.chains.contains_key(*k)) {
+                let known: Vec<&str> = self.chains.keys().map(String::as_str).collect();
+                return Err(error(
+                    "--chains",
+                    &format!(
+                        "unknown chain key {unknown:?} (known: {})",
+                        known.join(", ")
+                    ),
+                ));
+            }
+            self.chains.retain(|k, _| args.chains.contains(k));
+            self.venues.retain(|v| args.chains.contains(&v.chain));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use alloy::primitives::Address;
+
     use super::*;
     use crate::config::DexKind;
 
@@ -116,5 +296,157 @@ mod tests {
         });
         assert_eq!(c.chains["polygon"].rpc_url, "http://localhost:1");
         assert_eq!(c.chains["ethereum"].rpc_url, eth);
+    }
+
+    fn err_path(mutate: impl FnOnce(&mut ScanConfig)) -> String {
+        let mut c = ScanConfig::default_config();
+        mutate(&mut c);
+        c.validate().expect_err("should be invalid").path
+    }
+
+    #[test]
+    fn default_config_is_valid() {
+        assert_eq!(ScanConfig::default_config().validate(), Ok(()));
+    }
+
+    #[test]
+    fn settings_rules() {
+        assert_eq!(
+            err_path(|c| c.settings.min_spread_bps = 0),
+            "settings.min_spread_bps"
+        );
+        assert_eq!(
+            err_path(|c| c.settings.suspect_spread_bps = 50),
+            "settings.suspect_spread_bps"
+        );
+        assert_eq!(err_path(|c| c.settings.top = 0), "settings.top");
+        assert_eq!(
+            err_path(|c| c.settings.batch_size = 0),
+            "settings.batch_size"
+        );
+        assert_eq!(
+            err_path(|c| c.settings.batch_size = 1001),
+            "settings.batch_size"
+        );
+        assert_eq!(
+            err_path(|c| c.settings.request_timeout_secs = 0),
+            "settings.request_timeout_secs"
+        );
+        assert_eq!(
+            err_path(|c| c.settings.out_dir = PathBuf::new()),
+            "settings.out_dir"
+        );
+        // min_tvl_usd is a u64: every value, including 0, is valid.
+        let mut c = ScanConfig::default_config();
+        c.settings.min_tvl_usd = 0;
+        assert_eq!(c.validate(), Ok(()));
+    }
+
+    #[test]
+    fn chain_rules() {
+        assert_eq!(
+            err_path(|c| c.chains.get_mut("base").unwrap().name.clear()),
+            "chains.base.name"
+        );
+        assert_eq!(
+            err_path(|c| c.chains.get_mut("base").unwrap().chain_id = 0),
+            "chains.base.chain_id"
+        );
+        assert_eq!(
+            err_path(|c| c.chains.get_mut("polygon").unwrap().chain_id = 1),
+            "chains.polygon.chain_id"
+        );
+        assert_eq!(
+            err_path(|c| c.chains.get_mut("base").unwrap().wrapped_native.address = Address::ZERO),
+            "chains.base.wrapped_native.address"
+        );
+        assert_eq!(
+            err_path(|c| c.chains.get_mut("base").unwrap().stables.clear()),
+            "chains.base.stables"
+        );
+        assert_eq!(
+            err_path(|c| {
+                let b = c.chains.get_mut("base").unwrap();
+                b.stables[0].address = b.wrapped_native.address;
+            }),
+            "chains.base.stables[0].address"
+        );
+        assert_eq!(
+            err_path(|c| c.chains.get_mut("polygon").unwrap().stables[1].address = Address::ZERO),
+            "chains.polygon.stables[1].address"
+        );
+        assert_eq!(err_path(|c| c.chains.clear()), "chains");
+    }
+
+    #[test]
+    fn venue_rules() {
+        assert_eq!(err_path(|c| c.venues[2].name.clear()), "venues[2].name");
+        assert_eq!(
+            err_path(|c| c.venues[2].chain = "solana".into()),
+            "venues[2].chain"
+        );
+        assert_eq!(
+            err_path(|c| c.venues[2].factory = Address::ZERO),
+            "venues[2].factory"
+        );
+        let bad_kind = DEFAULT_TOML.replacen("kind = \"uniswap_v3\"", "kind = \"curve\"", 1);
+        assert!(ScanConfig::from_toml(&bad_kind).is_err());
+    }
+
+    #[test]
+    fn unknown_keys_rejected() {
+        assert!(ScanConfig::from_toml(&format!("{DEFAULT_TOML}\nfoo = 1")).is_err());
+        let typo = DEFAULT_TOML.replacen("min_tvl_usd", "min_tvl", 1);
+        assert!(ScanConfig::from_toml(&typo).is_err());
+    }
+
+    #[test]
+    fn cli_overrides() {
+        let mut c = ScanConfig::default_config();
+        let args = ScanArgs {
+            min_tvl_usd: Some(1_000),
+            min_spread_bps: Some(10),
+            top: Some(5),
+            out: Some(PathBuf::from("/tmp/x")),
+            chains: vec!["base".into(), "arbitrum".into()],
+            ..ScanArgs::default()
+        };
+        c.apply_overrides(&args).unwrap();
+        assert_eq!(c.settings.min_tvl_usd, 1_000);
+        assert_eq!(c.settings.min_spread_bps, 10);
+        assert_eq!(c.settings.top, 5);
+        assert_eq!(c.settings.out_dir, PathBuf::from("/tmp/x"));
+        assert_eq!(c.chains.keys().collect::<Vec<_>>(), ["arbitrum", "base"]);
+        assert!(
+            c.venues
+                .iter()
+                .all(|v| v.chain == "base" || v.chain == "arbitrum")
+        );
+        assert_eq!(c.venues.len(), 4);
+        assert_eq!(c.validate(), Ok(()));
+
+        let mut c = ScanConfig::default_config();
+        let err = c
+            .apply_overrides(&ScanArgs {
+                chains: vec!["solana".into()],
+                ..ScanArgs::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.path, "--chains");
+        assert!(err.message.contains("solana"));
+
+        // Overrides follow the same rules.
+        let mut c = ScanConfig::default_config();
+        c.apply_overrides(&ScanArgs {
+            top: Some(0),
+            ..ScanArgs::default()
+        })
+        .unwrap();
+        assert_eq!(c.validate().unwrap_err().path, "settings.top");
+        // No options → unchanged.
+        let mut c = ScanConfig::default_config();
+        c.apply_overrides(&ScanArgs::default()).unwrap();
+        assert_eq!(c.chains.len(), 7);
+        assert_eq!(c.settings.top, 30);
     }
 }

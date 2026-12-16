@@ -101,12 +101,12 @@ deviations, report writers, config validation) gets tests written and failing be
 
 ### Tests for User Story 3 (write first, must fail) ⚠️
 
-- [ ] T026 [P] [US3] Unit tests in `crates/dex-spread/src/scan/config.rs` for `ScanConfig::validate()` with path-named errors, one per rule: data-model.md `ScanSettings.min_spread_bps`, `ScanSettings.suspect_spread_bps`, `ScanSettings.top`, `ScanSettings.batch_size`, `ScanSettings.request_timeout_secs`, `ScanSettings.min_tvl_usd`, `ScanSettings.out_dir`; `ScanChain.name`, `ScanChain.chain_id` (> 0 and unique), `ScanChain.wrapped_native`, `ScanChain.stables`; `ScanVenue.name`, `ScanVenue.kind`, `ScanVenue.chain`, `ScanVenue.factory` (data-model.md ScanVenue = 001 Venue rules); unknown TOML key rejected; and `apply_overrides(&ScanArgs)` for each CLI option incl. `--chains` with an unknown key → error (data-model.md CLI overrides)
+- [X] T026 [P] [US3] Unit tests in `crates/dex-spread/src/scan/config.rs` for `ScanConfig::validate()` with path-named errors, one per rule: data-model.md `ScanSettings.min_spread_bps`, `ScanSettings.suspect_spread_bps`, `ScanSettings.top`, `ScanSettings.batch_size`, `ScanSettings.request_timeout_secs`, `ScanSettings.min_tvl_usd`, `ScanSettings.out_dir`; `ScanChain.name`, `ScanChain.chain_id` (> 0 and unique), `ScanChain.wrapped_native`, `ScanChain.stables`; `ScanVenue.name`, `ScanVenue.kind`, `ScanVenue.chain`, `ScanVenue.factory` (data-model.md ScanVenue = 001 Venue rules); unknown TOML key rejected; and `apply_overrides(&ScanArgs)` for each CLI option incl. `--chains` with an unknown key → error (data-model.md CLI overrides)
 
 ### Implementation for User Story 3
 
-- [ ] T027 [US3] Implement `ScanConfig::validate`, `ScanConfigError` and `apply_overrides` in `crates/dex-spread/src/scan/config.rs` until T026 passes; `--chains` also drops venues of unselected chains
-- [ ] T028 [US3] Add the options of contracts/cli-scan.md to the `scan` subcommand in `crates/dex-spread/src/main.rs` (`--config`, repeatable `--token-list`, `--chains`, `--min-tvl-usd`, `--min-spread-bps`, `--top`, `--out`); custom token lists replace the embedded ones; invalid options/config → message on stderr, exit 2
+- [X] T027 [US3] Implement `ScanConfig::validate`, `ScanConfigError` and `apply_overrides` in `crates/dex-spread/src/scan/config.rs` until T026 passes; `--chains` also drops venues of unselected chains
+- [X] T028 [US3] Add the options of contracts/cli-scan.md to the `scan` subcommand in `crates/dex-spread/src/main.rs` (`--config`, repeatable `--token-list`, `--chains`, `--min-tvl-usd`, `--min-spread-bps`, `--top`, `--out`); custom token lists replace the embedded ones; invalid options/config → message on stderr, exit 2
 - [ ] T029 [US3] Run quickstart.md V7–V8 and append results to `specs/002-multichain-spread-scanner/checklists/validation.md`
 
 **Checkpoint**: all stories independently functional

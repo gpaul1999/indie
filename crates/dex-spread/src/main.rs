@@ -36,14 +36,14 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     /// Scan token lists across chains and DEXes for price deviations.
-    Scan,
+    Scan(scan::config::ScanArgs),
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    if let Some(Command::Scan) = args.command {
-        std::process::exit(run_scan().await);
+    if let Some(Command::Scan(scan_args)) = args.command {
+        std::process::exit(run_scan(scan_args).await);
     }
     if !args.once {
         eprintln!("watch mode is not implemented yet (User Story 2); running once");
@@ -164,10 +164,14 @@ fn header() -> String {
 }
 
 /// `dex-spread scan` (contracts/cli-scan.md); returns the process exit code.
-async fn run_scan() -> i32 {
-    let mut config = scan::config::ScanConfig::default_config();
-    config.apply_rpc_overrides(|key| std::env::var(key).ok());
-    let lists = scan::tokens::embedded_lists();
+async fn run_scan(args: scan::config::ScanArgs) -> i32 {
+    let (config, lists) = match load_scan_inputs(&args) {
+        Ok(inputs) => inputs,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            return 2;
+        }
+    };
     let report = scan::run(&config, &lists).await;
     print!(
         "{}",
@@ -204,4 +208,36 @@ fn write_scan_files(report: &scan::report::ScanReport) -> Result<(PathBuf, PathB
     scan::report::write_csv(report, create(&csv)?)?;
     scan::report::write_json(report, create(&json)?)?;
     Ok((csv, json))
+}
+
+/// Config (file or built-in) with env and CLI overrides applied and validated, plus the token lists.
+fn load_scan_inputs(
+    args: &scan::config::ScanArgs,
+) -> Result<(scan::config::ScanConfig, Vec<scan::tokens::TokenList>)> {
+    let mut config = match &args.config {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("--config {}", path.display()))?;
+            scan::config::ScanConfig::from_toml(&text)
+                .with_context(|| format!("--config {}", path.display()))?
+        }
+        None => scan::config::ScanConfig::default_config(),
+    };
+    config.apply_rpc_overrides(|key| std::env::var(key).ok());
+    config.apply_overrides(args)?;
+    config.validate()?;
+    let lists = if args.token_list.is_empty() {
+        scan::tokens::embedded_lists()
+    } else {
+        args.token_list
+            .iter()
+            .map(|path| {
+                std::fs::read_to_string(path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|json| scan::tokens::parse_list(&json))
+                    .with_context(|| format!("--token-list {}", path.display()))
+            })
+            .collect::<Result<_>>()?
+    };
+    Ok((config, lists))
 }
