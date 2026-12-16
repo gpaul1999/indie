@@ -8,7 +8,7 @@ build container (network allowlist), so RPC endpoints are unverified — see R8.
 - **Decision**: `alloy` 2.8 with `default-features = false`, features `std`, `reqwest-rustls-tls`,
   `provider-http`, `contract`, `sol-types`.
 - **Rationale**: current standard Rust EVM library; `sol!` macro gives typed contract bindings;
-  one provider type works for every EVM chain. Leaving out default features drops signer crates,
+  one provider type works for every EVM chain. Leaving out default features drops all signer implementations (only the `alloy-signer` trait crate remains, required by `alloy-network`),
   which enforces Constitution VI (read-only) at the dependency level.
 - **Alternatives**: `ethers-rs` (deprecated in favour of alloy); raw JSON-RPC via `reqwest`
   (would hand-roll ABI encoding — more code, more bugs).

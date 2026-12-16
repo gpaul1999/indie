@@ -1,0 +1,66 @@
+# Built-in configuration. Addresses verified in specs/001-dex-price-spread/research.md (R6–R8).
+# Override any chain's endpoint with RPC_URL_<CHAIN KEY>, e.g. RPC_URL_BASE.
+
+[settings]
+interval_secs = 5
+timeout_secs = 3
+
+[chains.ethereum]
+name = "Ethereum"
+chain_id = 1
+rpc_url = "https://ethereum-rpc.publicnode.com"
+quote = { symbol = "USDC", address = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", decimals = 6 }
+
+[chains.arbitrum]
+name = "Arbitrum"
+chain_id = 42161
+rpc_url = "https://arbitrum-one-rpc.publicnode.com"
+quote = { symbol = "USDC", address = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", decimals = 6 }
+
+[chains.base]
+name = "Base"
+chain_id = 8453
+rpc_url = "https://base-rpc.publicnode.com"
+quote = { symbol = "USDC", address = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", decimals = 6 }
+
+[chains.bnb]
+name = "BNB Chain"
+chain_id = 56
+rpc_url = "https://bsc-rpc.publicnode.com"
+quote = { symbol = "USDT", address = "0x55d398326f99059fF775485246999027B3197955", decimals = 18 }
+
+[[venues]]
+name = "Uniswap v3"
+kind = "uniswap_v3"
+chain = "ethereum"
+factory = "0x1F98431c8aD98523631AE4a59f267346ea31F984"
+
+[[venues]]
+name = "Uniswap v3"
+kind = "uniswap_v3"
+chain = "arbitrum"
+factory = "0x1F98431c8aD98523631AE4a59f267346ea31F984"
+
+[[venues]]
+name = "Uniswap v3"
+kind = "uniswap_v3"
+chain = "base"
+factory = "0x33128a8fC17869897dcE68Ed026d694621f6FDfD"
+
+[[venues]]
+name = "PancakeSwap v3"
+kind = "pancake_v3"
+chain = "bnb"
+factory = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
+
+[assets.ETH]
+ethereum = { symbol = "WETH", address = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", decimals = 18 }
+arbitrum = { symbol = "WETH", address = "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", decimals = 18 }
+base = { symbol = "WETH", address = "0x4200000000000000000000000000000000000006", decimals = 18 }
+bnb = { symbol = "ETH", address = "0x2170Ed0880ac9A755fd29B2688956BD959F933F8", decimals = 18 }
+
+[assets.BTC]
+ethereum = { symbol = "WBTC", address = "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599", decimals = 8 }
+arbitrum = { symbol = "WBTC", address = "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f", decimals = 8 }
+base = { symbol = "cbBTC", address = "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", decimals = 8 }
+bnb = { symbol = "BTCB", address = "0x7130d2A12B9BCbFAe4f2634d864A1Ee1Ce3Ead9c", decimals = 18 }
