@@ -1,0 +1,32 @@
+# systemd unit for `dex-spread watch` (specs/003-telegram-watch).
+# Install:
+#   cargo build --release -p dex-spread
+#   sudo install -m 755 target/release/dex-spread /usr/local/bin/
+#   sudo install -d /etc/dex-spread
+#   sudo install -m 644 crates/dex-spread/config/scan.toml /etc/dex-spread/scan.toml   # edit freely; re-read every cycle
+#   sudo install -m 600 /dev/null /etc/dex-spread/env   # then put the variables below into it
+#       TELEGRAM_BOT_TOKEN=123456:ABC...
+#       TELEGRAM_CHAT_ID=123456789
+#       # optional, e.g. RPC_URL_ETHEREUM=https://...   (URLs with API keys belong here, not in scan.toml)
+#   sudo install -m 644 deploy/dex-spread-watch.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now dex-spread-watch
+# Logs: journalctl -u dex-spread-watch -f
+
+[Unit]
+Description=dex-spread watch: DEX price deviations to Telegram
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/dex-spread watch --config /etc/dex-spread/scan.toml
+EnvironmentFile=/etc/dex-spread/env
+Restart=always
+RestartSec=30
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

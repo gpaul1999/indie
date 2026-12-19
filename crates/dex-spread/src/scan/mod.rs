@@ -10,18 +10,25 @@ pub mod valuation;
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy::providers::{Provider, ProviderBuilder};
-use futures::future::join_all;
+use futures::{StreamExt, stream::FuturesUnordered};
 use jiff::Timestamp;
 
 use crate::config::Venue;
 use config::{ScanChain, ScanConfig};
+use deviation::Deviation;
 use report::{ChainCoverage, ChainStatus, ScanReport};
 use tokens::{Asset, TokenList};
 use valuation::{PoolState, VenuePrice};
 
 /// Scan every configured chain concurrently and collect the report (data-model.md ScanReport).
 /// Progress goes to stderr; a failing chain is marked skipped and the others continue.
-pub async fn run(config: &ScanConfig, lists: &[TokenList]) -> ScanReport {
+/// Each time a chain finishes, `on_new` receives the deviations that became known with it
+/// (pairs involving that chain and chains already done), highest spread first (003 FR-302).
+pub async fn run(
+    config: &ScanConfig,
+    lists: &[TokenList],
+    mut on_new: impl FnMut(Vec<Deviation>),
+) -> ScanReport {
     let started_at = Timestamp::now();
     let (assets, skipped) = tokens::group_assets(lists, &config.chains);
     eprintln!(
@@ -30,20 +37,26 @@ pub async fn run(config: &ScanConfig, lists: &[TokenList]) -> ScanReport {
         assets.iter().filter(|a| a.members.len() >= 2).count(),
         lists.len()
     );
-    let results = join_all(
-        config
-            .chains
-            .iter()
-            .map(|(key, chain)| scan_chain(key, chain, config, &assets)),
-    )
-    .await;
+    let mut pending: FuturesUnordered<_> = config
+        .chains
+        .iter()
+        .map(|(key, chain)| scan_chain(key, chain, config, &assets))
+        .collect();
 
     let mut chains = Vec::new();
     let mut venue_prices = Vec::new();
-    for (coverage, prices) in results {
+    while let Some((coverage, prices)) = pending.next().await {
+        let new = deviation::new_deviations(&venue_prices, &prices, &config.settings);
+        if !new.is_empty() {
+            on_new(new);
+        }
         chains.push(coverage);
         venue_prices.extend(prices);
     }
+    // Completion order varies; report in config order as before.
+    chains.sort_by(|a, b| a.key.cmp(&b.key));
+    venue_prices
+        .sort_by(|a, b| (&a.chain_key, a.asset, a.venue).cmp(&(&b.chain_key, b.asset, b.venue)));
     let deviations = deviation::deviations(&venue_prices, &config.settings);
     ScanReport {
         started_at,
@@ -95,7 +108,7 @@ async fn scan_chain(
     {
         Ok(f) => f,
         Err(e) => {
-            let reason = first_line(&e.to_string());
+            let reason = first_line(&redact_url(&e.to_string(), &chain.rpc_url));
             progress(format!("skipped: {reason}"));
             coverage.status = ChainStatus::Skipped(reason);
             return (coverage, Vec::new());
@@ -168,6 +181,20 @@ fn price_chain(
         .collect()
 }
 
+/// Replace the RPC URL (as configured or as normalized by the HTTP client) so API keys embedded in
+/// it never reach logs, Telegram or output files.
+fn redact_url(text: &str, rpc_url: &str) -> String {
+    let mut forms = vec![rpc_url.to_string()];
+    if let Ok(url) = rpc_url.parse::<reqwest::Url>() {
+        forms.push(url.to_string());
+    }
+    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    forms
+        .iter()
+        .filter(|f| !f.is_empty())
+        .fold(text.to_string(), |t, f| t.replace(f.as_str(), "<rpc_url>"))
+}
+
 /// First line of an error, at most 120 characters.
 fn first_line(text: &str) -> String {
     let line = text.lines().next().unwrap_or_default();
@@ -190,6 +217,19 @@ mod tests {
             address: Address::with_last_byte(n),
             decimals,
         }
+    }
+
+    #[test]
+    fn rpc_url_is_redacted_in_both_forms() {
+        let url = "https://RPC.example.com?key=SECRET";
+        let normalized = "error sending request for url (https://rpc.example.com/?key=SECRET)";
+        assert_eq!(
+            redact_url(normalized, url),
+            "error sending request for url (<rpc_url>)"
+        );
+        let raw = "bad https://RPC.example.com?key=SECRET here";
+        assert_eq!(redact_url(raw, url), "bad <rpc_url> here");
+        assert_eq!(redact_url("timeout after 20s", url), "timeout after 20s");
     }
 
     #[test]

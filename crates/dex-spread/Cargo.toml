@@ -14,7 +14,11 @@ comfy-table = "8"
 csv = "1.4"
 futures = "0.3"
 jiff = "1.1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "signal"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
 toml = "1.2"
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["net", "io-util"] }

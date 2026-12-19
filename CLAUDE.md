@@ -93,6 +93,8 @@ and each new session starts with full context in under a minute.
     `tokens` (token lists → assets via union-find on bridgeInfo), `fetch` (Multicall3 discovery + pinned reads, RPC),
     `valuation` (USD price/TVL, pool choice), `deviation` (venue pairs, filters, sort), `report` (table, CSV, JSON).
   - `config/default.toml` (001), `config/scan.toml` (002), `data/tokenlists/` (vendored snapshots + SOURCES.md).
+  - `src/notify.rs` — feature 003: Telegram message format + client (429 retry, token never in errors).
+- `deploy/dex-spread-watch.service` — systemd unit for `dex-spread watch`.
 - `specs/NNN-*/` — spec-kit artifacts per feature; `docs/research/` — research notes.
 - `README.md` — usage.
 
@@ -100,6 +102,8 @@ and each new session starts with full context in under a minute.
 - 001 dex-price-spread: MVP (US1, `--once`) done; US2 watch mode and US3 config validation not implemented.
 - 002 multichain-spread-scanner: all code tasks done (US1–US3); live-RPC validation (V1–V9) pending on the
   user's machine — see `specs/002-multichain-spread-scanner/checklists/validation.md`.
+- 003 telegram-watch: `dex-spread watch` done (loop, per-chain streaming of deviations, config reload per cycle,
+  Telegram via env `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`); live run with a real bot pending user (T308).
 
 ## Known issues
 - The cloud container's proxy blocks the public RPC hosts; live runs happen locally or with `RPC_URL_<CHAIN>`.

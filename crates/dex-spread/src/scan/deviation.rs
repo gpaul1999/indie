@@ -79,6 +79,21 @@ pub fn deviations(prices: &[VenuePrice], settings: &ScanSettings) -> Vec<Deviati
     out
 }
 
+/// Deviations that involve at least one price from `new` (a chain that just finished), given the prices
+/// of chains already done; sorted like `deviations`. Pairs within `done` were reported before.
+pub fn new_deviations(
+    done: &[VenuePrice],
+    new: &[VenuePrice],
+    settings: &ScanSettings,
+) -> Vec<Deviation> {
+    let is_new = |p: &VenuePrice| new.iter().any(|n| n.chain_key == p.chain_key);
+    let all: Vec<VenuePrice> = done.iter().chain(new).cloned().collect();
+    deviations(&all, settings)
+        .into_iter()
+        .filter(|d| is_new(&d.low) || is_new(&d.high))
+        .collect()
+}
+
 impl Deviation {
     fn min_tvl(&self) -> U256 {
         self.low.tvl_usd.min(self.high.tvl_usd)
@@ -218,5 +233,27 @@ mod tests {
         let d = deviations(&prices, &settings());
         let labels: Vec<_> = d.iter().map(|x| x.low.asset_label.as_str()).collect();
         assert_eq!(labels, ["ABE", "ZED", "THIN", "LOW"]);
+    }
+
+    #[test]
+    fn new_deviations_only_involve_the_new_chain() {
+        let done = [
+            vp(0, "A", 0, "x", 1_000, 5_000),
+            vp(0, "A", 1, "x", 1_100, 5_000), // x–x pair: already reported
+        ];
+        let new = [
+            vp(0, "A", 2, "y", 1_050, 5_000),
+            vp(0, "A", 3, "y", 1_200, 5_000),
+        ];
+        let d = new_deviations(&done, &new, &settings());
+        let pairs: Vec<(usize, usize)> = d.iter().map(|x| (x.low.venue, x.high.venue)).collect();
+        // 2 cross-chain pairs per new venue + 1 same-chain y–y pair, highest spread first
+        assert_eq!(pairs, [(0, 3), (2, 3), (1, 3), (0, 2), (2, 1)]);
+        assert!(
+            d.iter()
+                .all(|x| x.low.chain_key == "y" || x.high.chain_key == "y")
+        );
+        assert!(new_deviations(&done, &[], &settings()).is_empty());
+        assert_eq!(new_deviations(&[], &new, &settings()).len(), 1);
     }
 }

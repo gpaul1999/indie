@@ -189,7 +189,7 @@ pub fn utc(t: Timestamp) -> String {
 }
 
 /// e.g. `Arbitrum · Uniswap v3 · 0.05%`
-fn venue_label(v: &VenuePrice) -> String {
+pub(crate) fn venue_label(v: &VenuePrice) -> String {
     format!("{} · {} · {}", v.chain_name, v.dex, format_fee(v.fee))
 }
 
@@ -205,7 +205,7 @@ fn format_fee(fee: u32) -> String {
 }
 
 /// Whole USD with thousands separators, rounded half-up.
-fn format_usd_whole(value: UsdPrice) -> String {
+pub(crate) fn format_usd_whole(value: UsdPrice) -> String {
     let unit = U256::from(10u8).pow(U256::from(18u8));
     group_thousands(&((value + unit / U256::from(2u8)) / unit).to_string())
 }

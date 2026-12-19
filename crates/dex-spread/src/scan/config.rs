@@ -34,6 +34,8 @@ pub struct ScanSettings {
     /// Calls per multicall request.
     pub batch_size: usize,
     pub request_timeout_secs: u64,
+    /// `watch`: seconds from the start of one scan to the start of the next.
+    pub watch_interval_secs: u64,
 }
 
 impl Default for ScanSettings {
@@ -46,6 +48,7 @@ impl Default for ScanSettings {
             out_dir: PathBuf::from("scans"),
             batch_size: 300,
             request_timeout_secs: 20,
+            watch_interval_secs: 600,
         }
     }
 }
@@ -164,6 +167,11 @@ impl ScanConfig {
             !s.out_dir.as_os_str().is_empty(),
             "settings.out_dir",
             "must not be empty",
+        )?;
+        check(
+            s.watch_interval_secs >= 60,
+            "settings.watch_interval_secs",
+            "must be ≥ 60",
         )?;
 
         check(
@@ -285,6 +293,7 @@ mod tests {
         let c = ScanConfig::from_toml("chains = {}\nvenues = []").unwrap();
         assert_eq!(c.settings.min_tvl_usd, 50_000);
         assert_eq!(c.settings.batch_size, 300);
+        assert_eq!(c.settings.watch_interval_secs, 600);
     }
 
     #[test]
@@ -335,6 +344,10 @@ mod tests {
         assert_eq!(
             err_path(|c| c.settings.out_dir = PathBuf::new()),
             "settings.out_dir"
+        );
+        assert_eq!(
+            err_path(|c| c.settings.watch_interval_secs = 59),
+            "settings.watch_interval_secs"
         );
         // min_tvl_usd is a u64: every value, including 0, is valid.
         let mut c = ScanConfig::default_config();

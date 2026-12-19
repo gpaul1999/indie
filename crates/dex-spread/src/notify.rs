@@ -1,0 +1,279 @@
+//! Telegram notifications for `watch` (specs/003-telegram-watch FR-303, FR-305, FR-306).
+//! Outbound HTTPS only; the bot token is never written to logs or errors.
+
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail};
+use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
+
+use crate::format::format_spread;
+use crate::scan::deviation::{Deviation, DeviationKind};
+use crate::scan::report::{format_usd_adaptive, format_usd_whole, venue_label};
+
+/// One plain-text message per deviation.
+pub fn format_deviation(d: &Deviation) -> String {
+    let kind = match d.kind {
+        DeviationKind::CrossChain => "khác chain",
+        DeviationKind::SameChain => "cùng chain",
+    };
+    let mut m = format!(
+        "{} lệch {} · {kind}\n",
+        d.low.asset_label,
+        format_spread(Some(d.spread_bp100))
+    );
+    if d.suspect {
+        m += "⚠ suspect (có thể sai mapping token hoặc pool rỗng)\n";
+    }
+    for (label, v) in [("Rẻ", &d.low), ("Đắt", &d.high)] {
+        m += &format!(
+            "{label}: {}\n  {} @ {} USD · TVL {} USD\n  pool {} · block {}\n",
+            venue_label(v),
+            v.pair,
+            format_usd_adaptive(v.price_usd),
+            format_usd_whole(v.tvl_usd),
+            v.pool,
+            v.block
+        );
+    }
+    m
+}
+
+pub struct Telegram {
+    client: Client,
+    /// `<base>/bot<token>/sendMessage` — contains the token, never print it.
+    url: String,
+    chat_id: String,
+}
+
+impl Telegram {
+    pub fn new(client: Client, base_url: &str, token: &str, chat_id: &str) -> Self {
+        Self {
+            client,
+            url: format!("{base_url}/bot{token}/sendMessage"),
+            chat_id: chat_id.to_string(),
+        }
+    }
+
+    /// Send `text`; on HTTP 429 wait `retry_after` and try again, at most 3 attempts.
+    pub async fn send(&self, text: &str) -> Result<()> {
+        let body = serde_json::json!({
+            "chat_id": self.chat_id,
+            "text": text,
+            "disable_web_page_preview": true,
+        })
+        .to_string();
+        for attempt in 1..=3 {
+            // `without_url()`: reqwest errors otherwise include the URL, which holds the token.
+            let response = self
+                .client
+                .post(&self.url)
+                .header(CONTENT_TYPE, "application/json")
+                .body(body.clone())
+                .send()
+                .await
+                .map_err(|e| anyhow!("telegram: {}", e.without_url()))?;
+            let status = response.status();
+            let reply: serde_json::Value = response
+                .text()
+                .await
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+            if status.is_success() {
+                return Ok(());
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS && attempt < 3 {
+                let wait = reply["parameters"]["retry_after"].as_u64().unwrap_or(5);
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                continue;
+            }
+            bail!(
+                "telegram: HTTP {status}: {}",
+                reply["description"].as_str().unwrap_or("no description")
+            );
+        }
+        unreachable!("the last attempt returns")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy::primitives::{Address, U256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::scan::valuation::VenuePrice;
+
+    fn e(n: u8) -> U256 {
+        U256::from(10u8).pow(U256::from(n))
+    }
+
+    /// One side of a deviation; pool address = `n`, block = `n` × 10.
+    fn side(
+        chain: &str,
+        dex: &str,
+        fee: u32,
+        pair: &str,
+        price_cents: u64,
+        tvl: u64,
+        n: u8,
+    ) -> VenuePrice {
+        VenuePrice {
+            asset: 0,
+            asset_label: "UNI".into(),
+            venue: 0,
+            chain_key: chain.to_lowercase(),
+            chain_name: chain.into(),
+            dex: dex.into(),
+            fee,
+            pair: pair.into(),
+            pool: Address::with_last_byte(n),
+            price_usd: U256::from(price_cents) * e(16),
+            tvl_usd: U256::from(tvl) * e(18),
+            block: u64::from(n) * 10,
+        }
+    }
+
+    fn deviation(suspect: bool) -> Deviation {
+        Deviation {
+            low: side("Base", "Uniswap v3", 3000, "UNI/WETH", 594, 238_800, 1),
+            high: side(
+                "Ethereum",
+                "PancakeSwap v3",
+                2500,
+                "UNI/USDC",
+                612,
+                612_000,
+                2,
+            ),
+            kind: DeviationKind::CrossChain,
+            spread_bp100: U256::from(30_303u64),
+            suspect,
+        }
+    }
+
+    #[test]
+    fn message_has_asset_spread_and_both_sides() {
+        let m = format_deviation(&deviation(false));
+        let first = m.lines().next().unwrap();
+        assert_eq!(first, "UNI lệch 3.03% · khác chain");
+        for part in [
+            "Rẻ: Base · Uniswap v3 · 0.3%",
+            "UNI/WETH @ 5.94 USD · TVL 238,800 USD",
+            &format!("pool {} · block 10", Address::with_last_byte(1)),
+            "Đắt: Ethereum · PancakeSwap v3 · 0.25%",
+            "UNI/USDC @ 6.12 USD · TVL 612,000 USD",
+            &format!("pool {} · block 20", Address::with_last_byte(2)),
+        ] {
+            assert!(m.contains(part), "missing {part:?} in\n{m}");
+        }
+        assert!(!m.contains("suspect"));
+        let mut same = deviation(true);
+        same.kind = DeviationKind::SameChain;
+        let m = format_deviation(&same);
+        assert!(
+            m.starts_with("UNI lệch 3.03% · cùng chain\n⚠ suspect"),
+            "{m}"
+        );
+    }
+
+    /// Serve one canned response per request; return the raw requests received.
+    async fn mock(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for (status, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text
+                            .lines()
+                            .find_map(|l| {
+                                l.to_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                seen.push(String::from_utf8_lossy(&buf).to_string());
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        (base, handle)
+    }
+
+    fn client() -> Client {
+        Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn sends_json_to_bot_endpoint() {
+        let (base, server) = mock(vec![(200, r#"{"ok":true}"#)]).await;
+        Telegram::new(client(), &base, "123:SECRET", "42")
+            .send("hello")
+            .await
+            .unwrap();
+        let req = &server.await.unwrap()[0];
+        assert!(req.starts_with("POST /bot123:SECRET/sendMessage "), "{req}");
+        let body: serde_json::Value =
+            serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["chat_id"], "42");
+        assert_eq!(body["text"], "hello");
+    }
+
+    #[tokio::test]
+    async fn retries_after_429() {
+        let (base, server) = mock(vec![
+            (429, r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 1","parameters":{"retry_after":1}}"#),
+            (200, r#"{"ok":true}"#),
+        ])
+        .await;
+        let started = std::time::Instant::now();
+        Telegram::new(client(), &base, "t", "1")
+            .send("x")
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn errors_never_contain_the_token() {
+        let (base, _server) = mock(vec![(
+            400,
+            r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#,
+        )])
+        .await;
+        let err = Telegram::new(client(), &base, "123:SECRET", "1")
+            .send("x")
+            .await
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("chat not found"), "{text}");
+        assert!(!text.contains("SECRET"), "{text}");
+        // Connection failure: reqwest errors carry the URL unless stripped.
+        let err = Telegram::new(client(), "http://127.0.0.1:9", "123:SECRET", "1")
+            .send("x")
+            .await
+            .unwrap_err();
+        assert!(!format!("{err:#}").contains("SECRET"), "{err:#}");
+    }
+}

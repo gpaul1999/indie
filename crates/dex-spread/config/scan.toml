@@ -10,6 +10,7 @@ top = 30
 out_dir = "scans"
 batch_size = 300
 request_timeout_secs = 20
+watch_interval_secs = 600    # `watch`: one scan every 10 minutes
 
 [chains.ethereum]
 name = "Ethereum"

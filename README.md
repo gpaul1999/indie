@@ -64,6 +64,40 @@ Contracts: [CLI](specs/002-multichain-spread-scanner/contracts/cli-scan.md) ·
 [config](specs/002-multichain-spread-scanner/contracts/scan-config.md) ·
 [output files](specs/002-multichain-spread-scanner/contracts/output.md).
 
+## Watch job → Telegram
+
+`dex-spread watch` runs the scanner in a loop, every `settings.watch_interval_secs` (default 600 = 10 min),
+and sends **one Telegram message per deviation**. Each message gives the asset, spread %, cross-/same-chain,
+and for both sides chain · DEX · fee, pair, price, TVL, pool address and block. A pair is sent as soon as both
+of its chains have been read, without waiting for the whole scan. Every cycle sends every pair above the
+thresholds again; there is no deduplication. The thresholds are the scan's `min_spread_bps` and
+`min_tvl_usd`, and suspect rows are included.
+
+1. In Telegram, open **@BotFather** → `/newbot` → copy the token.
+2. Send any message to your new bot, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` in a browser
+   and copy `message.chat.id`.
+3. Run:
+
+```bash
+cp crates/dex-spread/config/scan.toml my-scan.toml   # edit thresholds / interval / chains here
+```
+```bash
+TELEGRAM_BOT_TOKEN=123456:ABC... TELEGRAM_CHAT_ID=123456789 cargo run --release -p dex-spread -- watch --config my-scan.toml
+```
+
+- **Config changes without restart**: the `--config` file is re-read before every cycle. An invalid edit is
+  logged and the last valid config is kept. Without `--config`, the built-in config is used, and changing it
+  needs a rebuild. All `scan` options (`--chains`, `--min-spread-bps`, …) also work with `watch`.
+- **Messages**: a start message confirms the setup. If no chain at all can be scanned in a cycle, a warning
+  is sent. Messages go out ≥ 1.1 s apart; a Telegram 429 is waited out and retried. Telegram errors are
+  logged and never stop the job.
+- **Secrets**: the bot token, chat id and any RPC URL with an API key come only from environment variables.
+  They never appear in logs: RPC URLs in error messages are replaced by `<rpc_url>`.
+- `watch` writes no CSV/JSON files; use `scan` for those. Progress and one summary line per cycle go to stderr.
+- **Keep it running**: on a Linux server, use the systemd unit in [`deploy/dex-spread-watch.service`](deploy/dex-spread-watch.service)
+  (install steps at its top; it restarts on failure and after reboots). On a laptop, run it in `tmux`/`screen`;
+  it stops while the laptop sleeps.
+
 ## Development
 
 ```bash

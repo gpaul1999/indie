@@ -1,6 +1,7 @@
 mod config;
 mod dex;
 mod format;
+mod notify;
 mod price;
 mod scan;
 mod spread;
@@ -37,13 +38,18 @@ struct Args {
 enum Command {
     /// Scan token lists across chains and DEXes for price deviations.
     Scan(scan::config::ScanArgs),
+    /// Scan every `settings.watch_interval_secs` and send each deviation to Telegram
+    /// (env TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID). The --config file is re-read every cycle.
+    Watch(scan::config::ScanArgs),
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    if let Some(Command::Scan(scan_args)) = args.command {
-        std::process::exit(run_scan(scan_args).await);
+    match args.command {
+        Some(Command::Scan(scan_args)) => std::process::exit(run_scan(scan_args).await),
+        Some(Command::Watch(scan_args)) => std::process::exit(run_watch(scan_args).await),
+        None => {}
     }
     if !args.once {
         eprintln!("watch mode is not implemented yet (User Story 2); running once");
@@ -172,7 +178,7 @@ async fn run_scan(args: scan::config::ScanArgs) -> i32 {
             return 2;
         }
     };
-    let report = scan::run(&config, &lists).await;
+    let report = scan::run(&config, &lists, |_| {}).await;
     print!(
         "{}",
         scan::report::render_terminal(&report, report.settings.top)
@@ -240,4 +246,94 @@ fn load_scan_inputs(
             .collect::<Result<_>>()?
     };
     Ok((config, lists))
+}
+
+const TELEGRAM_API: &str = "https://api.telegram.org";
+
+/// `dex-spread watch` (specs/003-telegram-watch): runs until killed; returns an exit code only on
+/// startup errors (2 = invalid options/config/credentials, 1 = HTTP client could not be built).
+async fn run_watch(args: scan::config::ScanArgs) -> i32 {
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let (Some(token), Some(chat_id)) = (env("TELEGRAM_BOT_TOKEN"), env("TELEGRAM_CHAT_ID")) else {
+        eprintln!("error: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID");
+        return 2;
+    };
+    let (mut config, mut lists) = match load_scan_inputs(&args) {
+        Ok(inputs) => inputs,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            return 2;
+        }
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: HTTP client: {e}");
+            return 1;
+        }
+    };
+    // Override only for tests or a self-hosted Bot API server.
+    let api = env("TELEGRAM_API_URL").unwrap_or_else(|| TELEGRAM_API.to_string());
+    let telegram = notify::Telegram::new(client, &api, &token, &chat_id);
+
+    // Messages queue here and go out ≥ 1.1 s apart while the scan keeps running.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Some(text) = rx.recv().await {
+            if let Err(e) = telegram.send(&text).await {
+                eprintln!("{e:#}");
+            }
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+    });
+
+    let s = &config.settings;
+    let _ = tx.send(format!(
+        "dex-spread watch đã chạy: {} chain ({}), {} venue, mỗi {} phút, báo khi lệch ≥ {} và TVL ≥ {} USD hai bên.",
+        config.chains.len(),
+        config.chains.keys().cloned().collect::<Vec<_>>().join(", "),
+        config.venues.len(),
+        s.watch_interval_secs / 60,
+        format::format_spread(Some(alloy::primitives::U256::from(s.min_spread_bps) * alloy::primitives::U256::from(100u8))),
+        format::group_thousands(&s.min_tvl_usd.to_string()),
+    ));
+
+    loop {
+        let started = Instant::now();
+        let report = scan::run(&config, &lists, |batch| {
+            for d in &batch {
+                let _ = tx.send(notify::format_deviation(d));
+            }
+        })
+        .await;
+        let ok = report
+            .chains
+            .iter()
+            .filter(|c| c.status == scan::report::ChainStatus::Ok)
+            .count();
+        eprintln!(
+            "{} cycle done in {}s: {ok}/{} chains ok, {} deviations sent to Telegram",
+            scan::report::utc(report.finished_at),
+            started.elapsed().as_secs(),
+            report.chains.len(),
+            report.deviations.len()
+        );
+        if ok == 0 {
+            let _ = tx.send(format!(
+                "⚠ dex-spread: không quét được chain nào lúc {} (RPC lỗi?). Job vẫn chạy tiếp.",
+                scan::report::utc(report.finished_at)
+            ));
+        }
+
+        let interval = Duration::from_secs(config.settings.watch_interval_secs);
+        tokio::time::sleep(interval.saturating_sub(started.elapsed())).await;
+        // Pick up config edits without a restart; keep the last valid config on error.
+        match load_scan_inputs(&args) {
+            Ok((c, l)) => (config, lists) = (c, l),
+            Err(e) => eprintln!("config reload failed, keeping the previous config: {e:#}"),
+        }
+    }
 }
