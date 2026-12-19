@@ -1,5 +1,6 @@
 # Built-in configuration for `dex-spread scan`.
-# Addresses verified in specs/002-multichain-spread-scanner/research.md (R2, R3, R8).
+# Addresses verified in specs/002-multichain-spread-scanner/research.md (R2, R3, R8);
+# QuoterV2 addresses in specs/004-execution-profit/research.md (R2).
 # Override any chain's endpoint with RPC_URL_<CHAIN KEY>, e.g. RPC_URL_POLYGON.
 
 [settings]
@@ -11,6 +12,8 @@ out_dir = "scans"
 batch_size = 300
 request_timeout_secs = 20
 watch_interval_secs = 600    # `watch`: one scan every 10 minutes
+# `watch` profit estimate (specs/004): trade sizes in USD tried for every deviation; the most profitable is reported.
+trade_sizes_usd = [100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000]
 
 [chains.ethereum]
 name = "Ethereum"
@@ -26,6 +29,7 @@ stables = [
 name = "Arbitrum"
 chain_id = 42161
 rpc_url = "https://arbitrum-one-rpc.publicnode.com"
+l1_fee = "arbitrum"           # L2 data fee via NodeInterface (specs/004 research R3)
 wrapped_native = { symbol = "WETH", address = "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", decimals = 18 }
 stables = [
   { symbol = "USDC", address = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", decimals = 6 },
@@ -35,6 +39,7 @@ stables = [
 name = "Base"
 chain_id = 8453
 rpc_url = "https://base-rpc.publicnode.com"
+l1_fee = "op_stack"           # L2 data fee via GasPriceOracle (specs/004 research R3)
 wrapped_native = { symbol = "WETH", address = "0x4200000000000000000000000000000000000006", decimals = 18 }
 stables = [
   { symbol = "USDC", address = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", decimals = 6 },
@@ -55,6 +60,7 @@ stables = [
 name = "Optimism"
 chain_id = 10
 rpc_url = "https://optimism-rpc.publicnode.com"
+l1_fee = "op_stack"
 wrapped_native = { symbol = "WETH", address = "0x4200000000000000000000000000000000000006", decimals = 18 }
 stables = [
   { symbol = "USDC", address = "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", decimals = 6 },
@@ -87,42 +93,49 @@ name = "Uniswap v3"
 kind = "uniswap_v3"
 chain = "ethereum"
 factory = "0x1F98431c8aD98523631AE4a59f267346ea31F984"
+quoter = "0x61fFE014bA17989E743c5F6cB21bF9697530B21e"
 
 [[venues]]
 name = "Uniswap v3"
 kind = "uniswap_v3"
 chain = "arbitrum"
 factory = "0x1F98431c8aD98523631AE4a59f267346ea31F984"
+quoter = "0x61fFE014bA17989E743c5F6cB21bF9697530B21e"
 
 [[venues]]
 name = "Uniswap v3"
 kind = "uniswap_v3"
 chain = "base"
 factory = "0x33128a8fC17869897dcE68Ed026d694621f6FDfD"
+quoter = "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a"
 
 [[venues]]
 name = "Uniswap v3"
 kind = "uniswap_v3"
 chain = "bnb"
 factory = "0xdB1d10011AD0Ff90774D0C6Bb92e5C5c8b4461F7"
+quoter = "0x78D78E420Da98ad378D7799bE8f4AF69033EB077"
 
 [[venues]]
 name = "Uniswap v3"
 kind = "uniswap_v3"
 chain = "optimism"
 factory = "0x1F98431c8aD98523631AE4a59f267346ea31F984"
+quoter = "0x61fFE014bA17989E743c5F6cB21bF9697530B21e"
 
 [[venues]]
 name = "Uniswap v3"
 kind = "uniswap_v3"
 chain = "polygon"
 factory = "0x1F98431c8aD98523631AE4a59f267346ea31F984"
+quoter = "0x61fFE014bA17989E743c5F6cB21bF9697530B21e"
 
 [[venues]]
 name = "Uniswap v3"
 kind = "uniswap_v3"
 chain = "avalanche"
 factory = "0x740b1c1de25031C31FF4fC9A62f554A55cdC1baD"
+quoter = "0xbe0F5544EC67e9B3b2D979aaA43f18Fd87E6257F"
 
 # --- PancakeSwap v3 (same factory on all four chains) ---
 [[venues]]
@@ -130,21 +143,25 @@ name = "PancakeSwap v3"
 kind = "pancake_v3"
 chain = "ethereum"
 factory = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
+quoter = "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997"
 
 [[venues]]
 name = "PancakeSwap v3"
 kind = "pancake_v3"
 chain = "arbitrum"
 factory = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
+quoter = "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997"
 
 [[venues]]
 name = "PancakeSwap v3"
 kind = "pancake_v3"
 chain = "base"
 factory = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
+quoter = "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997"
 
 [[venues]]
 name = "PancakeSwap v3"
 kind = "pancake_v3"
 chain = "bnb"
 factory = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
+quoter = "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997"

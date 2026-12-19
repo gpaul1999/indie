@@ -47,7 +47,7 @@ pub struct Chain {
     pub quote: Token,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Token {
     pub symbol: String,
@@ -55,13 +55,16 @@ pub struct Token {
     pub decimals: u8,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Venue {
     pub name: String,
     pub kind: DexKind,
     pub chain: String,
     pub factory: Address,
+    /// QuoterV2 of this DEX on this chain (`dex-spread watch` profit estimate, specs/004); optional.
+    #[serde(default)]
+    pub quoter: Option<Address>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

@@ -41,6 +41,20 @@ pub struct VenuePrice {
     pub price_usd: UsdPrice,
     pub tvl_usd: UsdPrice,
     pub block: u64,
+    /// The pool's two tokens and the quote's USD price, to quote and value a swap (specs/004).
+    pub asset_token: Token,
+    pub quote_token: Token,
+    pub quote_usd: UsdPrice,
+}
+
+/// A token for tests that only need a symbol and decimals.
+#[cfg(test)]
+pub(crate) fn test_token(symbol: &str, decimals: u8) -> Token {
+    Token {
+        symbol: symbol.into(),
+        address: Address::ZERO,
+        decimals,
+    }
 }
 
 /// `PoolState.asset` of a wrapped-native/stable pool read only to price the wrapped native, because no
@@ -200,6 +214,7 @@ mod tests {
             rpc_url: String::new(),
             wrapped_native: token("WETH", 0x50, 18),
             stables: vec![token("USDC", 0x60, 6), token("USDT", 0x40, 18)],
+            l1_fee: None,
         }
     }
 
@@ -316,6 +331,9 @@ mod tests {
             price_usd: usd(1),
             tvl_usd: usd(tvl),
             block: 1,
+            asset_token: test_token("X", 18),
+            quote_token: test_token("USDC", 6),
+            quote_usd: crate::price::one_usd(),
         }
     }
 

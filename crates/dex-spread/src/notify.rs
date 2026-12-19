@@ -6,16 +6,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use alloy::primitives::U256;
+use alloy::primitives::{I256, U256};
 use anyhow::{Result, anyhow, bail};
 use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::fees::{BRIDGE_REFERENCE_USD, ExecutionCost};
-use crate::format::{format_spread, group_thousands};
+use crate::format::{format_price, format_spread, group_thousands};
+use crate::price::{USD_DECIMALS, UsdPrice};
+use crate::profit::{Bridge, Estimate, Swap, diff_bp100, fill_price_usd, rescale};
 use crate::scan::config::ScanConfig;
 use crate::scan::deviation::{Deviation, DeviationKind};
 use crate::scan::report::{format_usd_adaptive, format_usd_whole, venue_label};
+use crate::scan::valuation::VenuePrice;
 use crate::spread::bps_to_bp100;
 
 /// Identifies a deviation's alert message across the send queue, so its execution-cost follow-up
@@ -54,60 +56,136 @@ pub fn format_deviation(d: &Deviation) -> String {
     m
 }
 
-/// Follow-up to `format_deviation`: best-effort cost to actually execute it — gas for both legs,
-/// plus (cross-chain only) a bridge-fee quote. `None` when nothing could be estimated at all
-/// (e.g. every RPC/HTTP lookup failed); the caller then sends no follow-up.
-pub fn format_cost(d: &Deviation, cost: &ExecutionCost) -> Option<String> {
-    let mut parts = Vec::new();
-    let mut total = U256::ZERO;
-
-    match d.kind {
-        DeviationKind::SameChain => {
-            if let Some(gas) = cost.low_gas_usd {
-                let swaps = gas * U256::from(2u8);
-                parts.push(format!(
-                    "gas 2 lệnh swap trên {}: ~{} USD",
-                    d.low.chain_name,
-                    format_usd_adaptive(swaps)
-                ));
-                total += swaps;
-            }
-        }
-        DeviationKind::CrossChain => {
-            if let (Some(low), Some(high)) = (cost.low_gas_usd, cost.high_gas_usd) {
-                let swaps = low + high;
-                parts.push(format!(
-                    "gas 2 lệnh swap ({} + {}): ~{} USD",
-                    d.low.chain_name,
-                    d.high.chain_name,
-                    format_usd_adaptive(swaps)
-                ));
-                total += swaps;
-            }
-            if let Some(bridge) = cost.bridge_usd {
-                parts.push(format!(
-                    "phí cầu (quy đổi {} USD): ~{} USD",
-                    group_thousands(&BRIDGE_REFERENCE_USD.to_string()),
-                    format_usd_adaptive(bridge)
-                ));
-                total += bridge;
-            }
-        }
-    }
-
-    if parts.is_empty() {
-        return None;
-    }
-    let summary = if parts.len() > 1 {
-        format!(" = ~{} USD", format_usd_adaptive(total))
-    } else {
-        String::new()
+/// Follow-up to `format_deviation` (specs/004 FR-406): what executing it at the best trade size would
+/// return, with each cost named; a part that could not be priced is said, never counted as zero.
+pub fn format_estimate(d: &Deviation, e: &Estimate) -> String {
+    let asset = &d.low.asset_label;
+    let t = match &e.result {
+        Ok(t) => t,
+        Err(reason) => return format!("{asset} · không ước tính được lợi nhuận: {reason}"),
     };
-    Some(format!(
-        "{} phí thực hiện ước tính: {}{summary}",
-        d.low.asset_label,
-        parts.join(" + "),
-    ))
+    let tried = format!(
+        "đã thử {} – {} USD",
+        group_thousands(&e.sizes.0.to_string()),
+        group_thousands(&e.sizes.1.to_string())
+    );
+    let size = group_thousands(&t.size_usd.to_string());
+    let mut m = if t.net_usd > I256::ZERO {
+        format!("{asset} · ước tính khi thực hiện: lãi nhất ở lệnh {size} USD ({tried})\n")
+    } else {
+        format!(
+            "{asset} · ước tính khi thực hiện: không có lãi ở cỡ lệnh nào ({tried}); đỡ lỗ nhất: lệnh {size} USD\n"
+        )
+    };
+    let (low, high) = (&d.low, &d.high);
+    let leg = |verb: &str, v: &VenuePrice, swap: &Swap, buy: bool, usd: UsdPrice| {
+        let (tin, tout) = if buy {
+            (&v.quote_token, &v.asset_token)
+        } else {
+            (&v.asset_token, &v.quote_token)
+        };
+        let asset_amount = if buy { swap.amount_out } else { swap.amount_in };
+        let fill = fill_price_usd(usd, asset_amount, v.asset_token.decimals).unwrap_or_default();
+        format!(
+            "{verb} {}: {} {} → {} {} · giá khớp {} USD ({} so với giá báo)\n",
+            venue_label(v),
+            amount(swap.amount_in, tin.decimals),
+            tin.symbol,
+            amount(swap.amount_out, tout.decimals),
+            tout.symbol,
+            format_usd_adaptive(fill),
+            signed_pct(diff_bp100(fill, v.price_usd).unwrap_or_default()),
+        )
+    };
+    m += &leg("Mua", low, &t.buy, true, t.in_usd);
+    match &t.bridge {
+        Bridge::NotNeeded => {}
+        Bridge::Quoted(q) => {
+            m += &format!(
+                "Cầu {} ({}): {} → {} {} · phí trả thêm {} USD\n",
+                q.tool,
+                duration(q.duration_secs),
+                amount(t.buy.amount_out, low.asset_token.decimals),
+                amount(q.to_amount, high.asset_token.decimals),
+                high.asset_token.symbol,
+                money(q.extra_usd),
+            )
+        }
+        Bridge::NotAsked => m += "Cầu: không hỏi giá vì lệnh đã lỗ trước phí cầu\n",
+        Bridge::Failed(reason) => {
+            m += &format!("Cầu: chưa có báo giá ({reason}); kết quả dưới đây chưa trừ phí cầu\n")
+        }
+    }
+    m += &leg("Bán", high, &t.sell, false, t.out_usd);
+    let gas = |g: Option<UsdPrice>| {
+        g.map_or("chưa tính được".into(), |g| {
+            format!("{} USD", money(g))
+        })
+    };
+    m += &match d.kind {
+        DeviationKind::SameChain => format!(
+            "Gas 2 swap trên {}: {}\n",
+            low.chain_name,
+            gas(t.gas_low_usd.zip(t.gas_high_usd).map(|(a, b)| a + b))
+        ),
+        DeviationKind::CrossChain => format!(
+            "Gas: {} {} · {} {}\n",
+            low.chain_name,
+            gas(t.gas_low_usd),
+            high.chain_name,
+            gas(t.gas_high_usd)
+        ),
+    };
+    for note in &t.notes {
+        m += &format!("⚠ Chưa tính: {note}\n");
+    }
+    let label = if t.net_usd > I256::ZERO {
+        "Lãi ròng"
+    } else {
+        "Lỗ ròng"
+    };
+    let pct = if t.in_usd.is_zero() {
+        U256::ZERO
+    } else {
+        t.net_usd.unsigned_abs() * U256::from(1_000_000u64) / t.in_usd
+    };
+    let sign = if t.net_usd.is_negative() { "−" } else { "+" };
+    m += &format!(
+        "{label}: {sign}{} USD ({sign}{} vốn)",
+        money(t.net_usd.unsigned_abs()),
+        format_spread(Some(pct))
+    );
+    if !t.notes.is_empty() || matches!(t.bridge, Bridge::Failed(_)) {
+        m += " · chưa đủ chi phí";
+    }
+    m
+}
+
+/// Token base units → human amount (same style as prices).
+fn amount(value: U256, decimals: u8) -> String {
+    format_usd_adaptive(rescale(value, decimals, USD_DECIMALS))
+}
+
+/// USD ×10^18 → cents; a nonzero amount under a cent shows as `<0.01`.
+fn money(usd: UsdPrice) -> String {
+    if !usd.is_zero() && usd < U256::from(5u64) * U256::from(10u64).pow(U256::from(15u8)) {
+        return "<0.01".into();
+    }
+    format_price(usd)
+}
+
+/// Signed bp100 → `+1.01%` / `−0.49%`.
+fn signed_pct(bp100: I256) -> String {
+    let sign = if bp100.is_negative() { "−" } else { "+" };
+    format!("{sign}{}", format_spread(Some(bp100.unsigned_abs())))
+}
+
+fn duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} giây")
+    } else {
+        format!("~{} phút", (secs + 30) / 60)
+    }
 }
 
 /// Start message: chains, venues, interval and every alert threshold (FR-307).
@@ -271,11 +349,13 @@ async fn send_logged(
 #[cfg(test)]
 mod tests {
     use alloy::primitives::{Address, U256};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     use super::*;
+    use crate::fees::BridgeQuote;
+    use crate::profit::{Trade, value_trade, with_bridge};
     use crate::scan::valuation::VenuePrice;
+    use crate::scan::valuation::test_token;
+    use crate::test_http::{client, mock};
 
     fn e(n: u8) -> U256 {
         U256::from(10u8).pow(U256::from(n))
@@ -304,6 +384,9 @@ mod tests {
             price_usd: U256::from(price_cents) * e(16),
             tvl_usd: U256::from(tvl) * e(18),
             block: u64::from(n) * 10,
+            asset_token: crate::scan::valuation::test_token("X", 18),
+            quote_token: crate::scan::valuation::test_token("USDC", 6),
+            quote_usd: crate::price::one_usd(),
         }
     }
 
@@ -354,103 +437,135 @@ mod tests {
         U256::from(whole) * e(18)
     }
 
-    #[test]
-    fn format_cost_is_none_when_nothing_was_estimated() {
-        assert_eq!(
-            format_cost(&deviation(false), &ExecutionCost::default()),
-            None
-        );
-    }
-
-    #[test]
-    fn format_cost_same_chain_doubles_the_gas_estimate() {
+    /// UNI bought on Base with WETH (at 2,475 USD), sold on Ethereum for USDC.
+    fn uni_deviation() -> Deviation {
         let mut d = deviation(false);
+        for v in [&mut d.low, &mut d.high] {
+            v.asset_token = test_token("UNI", 18);
+        }
+        d.low.quote_token = test_token("WETH", 18);
+        d.low.quote_usd = usd(2_475);
+        d.high.quote_token = test_token("USDC", 6);
+        d
+    }
+
+    fn cents(c: u64) -> U256 {
+        U256::from(c) * e(16)
+    }
+
+    fn swap(amount_in: U256, amount_out: U256) -> Swap {
+        Swap {
+            amount_in,
+            amount_out,
+            pool_gas: 0,
+        }
+    }
+
+    fn estimate(t: Trade) -> Estimate {
+        Estimate {
+            sizes: (100, 100_000),
+            result: Ok(t),
+        }
+    }
+
+    /// 1 WETH → 412.5 UNI (fill 6.00), bridge to 412 UNI (+0.62 USD), → 2,509.08 USDC (fill 6.09);
+    /// gas 0.03 + 3.40 → net 2,509.08 − 2,475 − 0.03 − 3.40 − 0.62 = 30.03.
+    fn cross_chain_trade(d: &Deviation) -> Trade {
+        let buy = swap(e(18), U256::from(4_125u64) * e(17));
+        let pre = swap(U256::from(4_125u64) * e(17), U256::from(2_520_000_000u64));
+        let t = value_trade(
+            2_475,
+            buy,
+            pre,
+            &d.low,
+            &d.high,
+            Some(cents(3)),
+            Some(cents(340)),
+        );
+        let q = BridgeQuote {
+            to_amount: U256::from(412u64) * e(18),
+            extra_usd: cents(62),
+            tool: "Across".into(),
+            duration_secs: 62,
+        };
+        let sell = swap(q.to_amount, U256::from(2_509_080_000u64));
+        with_bridge(t, q, sell, &d.high)
+    }
+
+    #[test]
+    fn estimate_message_cross_chain() {
+        let d = uni_deviation();
+        let m = format_estimate(&d, &estimate(cross_chain_trade(&d)));
+        assert_eq!(
+            m,
+            "UNI · ước tính khi thực hiện: lãi nhất ở lệnh 2,475 USD (đã thử 100 – 100,000 USD)\n\
+             Mua Base · Uniswap v3 · 0.3%: 1.00 WETH → 412.50 UNI · giá khớp 6.00 USD (+1.01% so với giá báo)\n\
+             Cầu Across (~1 phút): 412.50 → 412.00 UNI · phí trả thêm 0.62 USD\n\
+             Bán Ethereum · PancakeSwap v3 · 0.25%: 412.00 UNI → 2,509.08 USDC · giá khớp 6.09 USD (−0.49% so với giá báo)\n\
+             Gas: Base 0.03 USD · Ethereum 3.40 USD\n\
+             Lãi ròng: +30.03 USD (+1.21% vốn)"
+        );
+    }
+
+    #[test]
+    fn estimate_message_same_chain_loss_with_missing_gas() {
+        let mut d = uni_deviation();
         d.kind = DeviationKind::SameChain;
-        let cost = ExecutionCost {
-            low_gas_usd: Some(usd(5)),
-            high_gas_usd: None,
-            bridge_usd: None,
-        };
-        let m = format_cost(&d, &cost).unwrap();
+        d.high.chain_name = "Base".into();
+        d.low.quote_token = test_token("USDC", 6);
+        d.low.quote_usd = usd(1);
+        // 100 USDC → 16 UNI (fill 6.25, +5.22 %), 16 UNI → 97.92 USDC (fill 6.12, +0.00 %).
+        let buy = swap(U256::from(100_000_000u64), U256::from(16u8) * e(18));
+        let sell = swap(U256::from(16u8) * e(18), U256::from(97_920_000u64));
+        let mut t = value_trade(100, buy, sell, &d.low, &d.high, None, None);
+        t.notes = vec!["gas Base: chưa có giá WETH".into()];
+        let m = format_estimate(&d, &estimate(t));
         assert_eq!(
             m,
-            "UNI phí thực hiện ước tính: gas 2 lệnh swap trên Base: ~10.00 USD"
+            "UNI · ước tính khi thực hiện: không có lãi ở cỡ lệnh nào (đã thử 100 – 100,000 USD); đỡ lỗ nhất: lệnh 100 USD\n\
+             Mua Base · Uniswap v3 · 0.3%: 100.00 USDC → 16.00 UNI · giá khớp 6.25 USD (+5.22% so với giá báo)\n\
+             Bán Base · PancakeSwap v3 · 0.25%: 16.00 UNI → 97.92 USDC · giá khớp 6.12 USD (+0.00% so với giá báo)\n\
+             Gas 2 swap trên Base: chưa tính được\n\
+             ⚠ Chưa tính: gas Base: chưa có giá WETH\n\
+             Lỗ ròng: −2.08 USD (−2.08% vốn) · chưa đủ chi phí"
         );
     }
 
     #[test]
-    fn format_cost_cross_chain_combines_gas_and_bridge() {
-        let cost = ExecutionCost {
-            low_gas_usd: Some(usd(2)),
-            high_gas_usd: Some(usd(3)),
-            bridge_usd: Some(usd(1)),
+    fn estimate_message_names_missing_bridge_and_errors() {
+        let d = uni_deviation();
+        let mut t = cross_chain_trade(&d);
+        t.bridge = Bridge::Failed("li.quest: HTTP 404: No route".into());
+        let m = format_estimate(&d, &estimate(t.clone()));
+        assert!(
+            m.contains("\nCầu: chưa có báo giá (li.quest: HTTP 404: No route); kết quả dưới đây chưa trừ phí cầu\n"),
+            "{m}"
+        );
+        assert!(m.ends_with(" · chưa đủ chi phí"), "{m}");
+        t.bridge = Bridge::NotAsked;
+        let m = format_estimate(&d, &estimate(t));
+        assert!(
+            m.contains("\nCầu: không hỏi giá vì lệnh đã lỗ trước phí cầu\n"),
+            "{m}"
+        );
+        let err = Estimate {
+            sizes: (100, 100_000),
+            result: Err("Uniswap v3 trên Base chưa có quoter trong config".into()),
         };
-        let m = format_cost(&deviation(false), &cost).unwrap();
         assert_eq!(
-            m,
-            "UNI phí thực hiện ước tính: gas 2 lệnh swap (Base + Ethereum): ~5.00 USD \
-             + phí cầu (quy đổi 1,000 USD): ~1.00 USD = ~6.00 USD"
+            format_estimate(&d, &err),
+            "UNI · không ước tính được lợi nhuận: Uniswap v3 trên Base chưa có quoter trong config"
         );
     }
 
     #[test]
-    fn format_cost_cross_chain_partial_has_no_total() {
-        let cost = ExecutionCost {
-            low_gas_usd: None,
-            high_gas_usd: None,
-            bridge_usd: Some(usd(1)),
-        };
-        let m = format_cost(&deviation(false), &cost).unwrap();
-        assert_eq!(
-            m,
-            "UNI phí thực hiện ước tính: phí cầu (quy đổi 1,000 USD): ~1.00 USD"
-        );
-    }
-
-    /// Serve one canned response per request; return the raw requests received.
-    async fn mock(
-        responses: Vec<(u16, &'static str)>,
-    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let handle = tokio::spawn(async move {
-            let mut seen = Vec::new();
-            for (status, body) in responses {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                loop {
-                    let n = sock.read(&mut chunk).await.unwrap();
-                    buf.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&buf).to_string();
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let len = text
-                            .lines()
-                            .find_map(|l| {
-                                l.to_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|v| v.trim().parse::<usize>().unwrap())
-                            })
-                            .unwrap_or(0);
-                        if buf.len() >= end + 4 + len {
-                            break;
-                        }
-                    }
-                }
-                seen.push(String::from_utf8_lossy(&buf).to_string());
-                let reply = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                sock.write_all(reply.as_bytes()).await.unwrap();
-            }
-            seen
-        });
-        (base, handle)
-    }
-
-    fn client() -> Client {
-        Client::builder().no_proxy().build().unwrap()
+    fn money_shows_cents_and_flags_dust() {
+        assert_eq!(money(cents(340)), "3.40");
+        assert_eq!(money(U256::from(1u8)), "<0.01");
+        assert_eq!(money(U256::ZERO), "0.00");
+        assert_eq!(duration(45), "45 giây");
+        assert_eq!(duration(62), "~1 phút");
+        assert_eq!(duration(600), "~10 phút");
     }
 
     #[tokio::test]

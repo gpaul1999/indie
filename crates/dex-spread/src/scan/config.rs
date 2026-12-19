@@ -10,7 +10,7 @@ use crate::config::{Token, Venue};
 
 const DEFAULT_TOML: &str = include_str!("../../config/scan.toml");
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanConfig {
     #[serde(default)]
@@ -36,6 +36,8 @@ pub struct ScanSettings {
     pub request_timeout_secs: u64,
     /// `watch`: seconds from the start of one scan to the start of the next.
     pub watch_interval_secs: u64,
+    /// `watch` profit estimate: trade sizes (whole USD, increasing) tried per deviation (specs/004).
+    pub trade_sizes_usd: Vec<u64>,
 }
 
 impl Default for ScanSettings {
@@ -49,11 +51,14 @@ impl Default for ScanSettings {
             batch_size: 300,
             request_timeout_secs: 20,
             watch_interval_secs: 600,
+            trade_sizes_usd: vec![
+                100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000,
+            ],
         }
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanChain {
     pub name: String,
@@ -61,6 +66,18 @@ pub struct ScanChain {
     pub rpc_url: String,
     pub wrapped_native: Token,
     pub stables: Vec<Token>,
+    /// How this L2 charges for posting transaction data to L1 (none on an L1). specs/004 research R3.
+    #[serde(default)]
+    pub l1_fee: Option<L1Fee>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum L1Fee {
+    /// OP-stack `GasPriceOracle.getL1Fee` (Base, Optimism).
+    OpStack,
+    /// Arbitrum `NodeInterface.gasEstimateL1Component`.
+    Arbitrum,
 }
 
 impl ScanConfig {
@@ -173,6 +190,13 @@ impl ScanConfig {
             "settings.watch_interval_secs",
             "must be ≥ 60",
         )?;
+        check(
+            !s.trade_sizes_usd.is_empty()
+                && s.trade_sizes_usd[0] > 0
+                && s.trade_sizes_usd.windows(2).all(|w| w[0] < w[1]),
+            "settings.trade_sizes_usd",
+            "must be non-empty, > 0 and strictly increasing",
+        )?;
 
         check(
             !self.chains.is_empty(),
@@ -227,6 +251,11 @@ impl ScanConfig {
                 &format!("unknown chain {:?}", v.chain),
             )?;
             check(!v.factory.is_zero(), &path("factory"), "must not be zero")?;
+            check(
+                v.quoter.is_none_or(|q| !q.is_zero()),
+                &path("quoter"),
+                "must not be zero",
+            )?;
         }
         Ok(())
     }
@@ -286,6 +315,26 @@ mod tests {
         assert_eq!(pancake, 4);
         assert_eq!(c.settings.min_spread_bps, 100);
         assert_eq!(c.settings.top, 30);
+        assert!(c.venues.iter().all(|v| v.quoter.is_some()));
+        let uni_eth = c
+            .venues
+            .iter()
+            .find(|v| v.chain == "ethereum" && v.kind == DexKind::UniswapV3)
+            .unwrap();
+        assert_eq!(
+            uni_eth.quoter.unwrap().to_string(),
+            "0x61fFE014bA17989E743c5F6cB21bF9697530B21e"
+        );
+        assert_eq!(c.chains["arbitrum"].l1_fee, Some(L1Fee::Arbitrum));
+        assert_eq!(c.chains["base"].l1_fee, Some(L1Fee::OpStack));
+        assert_eq!(c.chains["optimism"].l1_fee, Some(L1Fee::OpStack));
+        assert_eq!(c.chains["ethereum"].l1_fee, None);
+        assert_eq!(
+            c.settings.trade_sizes_usd,
+            [
+                100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000
+            ]
+        );
     }
 
     #[test]
@@ -294,6 +343,7 @@ mod tests {
         assert_eq!(c.settings.min_tvl_usd, 50_000);
         assert_eq!(c.settings.batch_size, 300);
         assert_eq!(c.settings.watch_interval_secs, 600);
+        assert_eq!(c.settings.trade_sizes_usd.len(), 10);
     }
 
     #[test]
@@ -349,6 +399,12 @@ mod tests {
             err_path(|c| c.settings.watch_interval_secs = 59),
             "settings.watch_interval_secs"
         );
+        for bad in [vec![], vec![0, 100], vec![100, 100], vec![500, 100]] {
+            assert_eq!(
+                err_path(|c| c.settings.trade_sizes_usd = bad),
+                "settings.trade_sizes_usd"
+            );
+        }
         // min_tvl_usd is a u64: every value, including 0, is valid.
         let mut c = ScanConfig::default_config();
         c.settings.min_tvl_usd = 0;
@@ -404,6 +460,16 @@ mod tests {
         );
         let bad_kind = DEFAULT_TOML.replacen("kind = \"uniswap_v3\"", "kind = \"curve\"", 1);
         assert!(ScanConfig::from_toml(&bad_kind).is_err());
+        assert_eq!(
+            err_path(|c| c.venues[2].quoter = Some(Address::ZERO)),
+            "venues[2].quoter"
+        );
+        // A venue without a quoter is valid: its deviations just get no profit estimate.
+        let mut c = ScanConfig::default_config();
+        c.venues[2].quoter = None;
+        assert_eq!(c.validate(), Ok(()));
+        let bad_l1 = DEFAULT_TOML.replacen("l1_fee = \"arbitrum\"", "l1_fee = \"zk\"", 1);
+        assert!(ScanConfig::from_toml(&bad_l1).is_err());
     }
 
     #[test]

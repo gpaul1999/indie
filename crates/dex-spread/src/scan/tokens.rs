@@ -275,6 +275,7 @@ mod tests {
                 address: a(usdc),
                 decimals: 6,
             }],
+            l1_fee: None,
         }
     }
 

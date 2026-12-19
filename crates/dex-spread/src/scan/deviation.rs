@@ -134,6 +134,9 @@ mod tests {
             price_usd: usd_milli(price_milli),
             tvl_usd: U256::from(tvl_usd) * U256::from(10u64).pow(U256::from(18u8)),
             block: 7,
+            asset_token: crate::scan::valuation::test_token("X", 18),
+            quote_token: crate::scan::valuation::test_token("USDC", 6),
+            quote_usd: crate::price::one_usd(),
         }
     }
 

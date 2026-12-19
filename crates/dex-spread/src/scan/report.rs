@@ -431,6 +431,9 @@ pub(crate) mod tests {
             price_usd: price,
             tvl_usd: U256::from(tvl_whole) * e(18),
             block: 100,
+            asset_token: crate::scan::valuation::test_token("X", 18),
+            quote_token: crate::scan::valuation::test_token("USDC", 6),
+            quote_usd: crate::price::one_usd(),
         }
     }
 

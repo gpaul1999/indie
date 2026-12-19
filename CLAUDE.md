@@ -94,8 +94,11 @@ and each new session starts with full context in under a minute.
     `valuation` (USD price/TVL, pool choice), `deviation` (venue pairs, filters, sort), `report` (table, CSV, JSON).
   - `config/default.toml` (001), `config/scan.toml` (002), `data/tokenlists/` (vendored snapshots + SOURCES.md).
   - `src/notify.rs` — feature 003: Telegram message format + client (429 retry, token never in errors).
-  - `src/fees.rs` — execution-cost follow-up per deviation: gas for both legs (own RPC) plus, cross-chain
-    only, a bridge-fee quote (LI.FI `li.quest`, no API key, $1,000 USDC reference). Best-effort/async.
+  - `src/fees.rs` — feature 004 cost inputs: per-chain gas context (`eth_gasPrice` + L2 L1-data fee via OP
+    GasPriceOracle / Arbitrum NodeInterface, `l1_fee` in scan.toml), LI.FI bridge quote client (`li.quest`,
+    optional env `LIFI_API_KEY`, never logged).
+  - `src/profit.rs` — feature 004 profit estimate per deviation: QuoterV2 quotes (venue `quoter` in scan.toml)
+    for each `settings.trade_sizes_usd`, best net size, bridge + re-quote cross-chain; sent as a Telegram reply.
 - `deploy/dex-spread-watch.service` — systemd unit for `dex-spread watch`.
 - `.env.example` — template for `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`/`RPC_URL_<CHAIN>`; copy to `.env`
   (gitignored) — `watch`/`scan` load it via `dotenvy` before reading env vars.
@@ -109,6 +112,7 @@ and each new session starts with full context in under a minute.
   user's machine — see `specs/002-multichain-spread-scanner/checklists/validation.md`.
 - 003 telegram-watch: `dex-spread watch` done (loop, per-chain streaming of deviations, config reload per cycle,
   Telegram via env `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`); live run with a real bot pending user (T308).
+- 004 execution-profit: done (T401–T415); live check against real quoters/LI.FI pending user (T416).
 
 ## Known issues
 - The cloud container's proxy blocks the public RPC hosts; live runs happen locally or with `RPC_URL_<CHAIN>`.

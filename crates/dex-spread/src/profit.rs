@@ -1,0 +1,683 @@
+//! Estimated profit of executing a deviation (specs/004): buy on the cheaper pool, bridge when the
+//! venues are on different chains, sell on the dearer pool. Swap outputs come from each DEX's QuoterV2,
+//! the same simulation DEX interfaces show as "you receive" (research R1), for every size in
+//! `settings.trade_sizes_usd`; the most profitable size is reported. Exact integer math throughout.
+
+use std::collections::BTreeMap;
+
+use alloy::primitives::{Address, I256, U256, U512, aliases::U24, ruint::UintTryFrom};
+use alloy::providers::{DynProvider, Provider, ProviderBuilder};
+use alloy::sol_types::SolCall;
+use anyhow::{Context as _, Result};
+use tokio::sync::{OnceCell, Semaphore};
+
+use crate::dex::IQuoterV2;
+use crate::fees::{self, BridgeQuote, GasContext, Lifi};
+use crate::price::{UsdPrice, one_usd};
+use crate::scan::config::{ScanChain, ScanConfig};
+use crate::scan::deviation::{Deviation, DeviationKind};
+use crate::scan::valuation::VenuePrice;
+
+/// Estimates running at once per `watch` process; each one makes a few RPC calls on two chains.
+const MAX_CONCURRENT_ESTIMATES: usize = 4;
+
+/// TickMath bounds (identical in Uniswap and PancakeSwap v3). A quote with `sqrtPriceLimitX96 = 0`
+/// that ends at `MIN + 1` or `MAX - 1` ran out of liquidity before using the whole input (research R1).
+const MIN_SQRT_RATIO: u64 = 4_295_128_739;
+const MAX_SQRT_RATIO: &str = "1461446703485210103287273052203988822378723970342";
+
+/// One quoted swap, in token base units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Swap {
+    pub amount_in: U256,
+    pub amount_out: U256,
+    /// QuoterV2 `gasEstimate` of the pool swap (router overhead is added by `fees::swap_gas_usd`).
+    pub pool_gas: u64,
+}
+
+/// What happened to the bridge leg of the best trade.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Bridge {
+    /// Same-chain deviation: nothing to bridge.
+    NotNeeded,
+    /// LI.FI quote for the exact amount bought; `Trade::sell` was quoted again with what arrives.
+    Quoted(BridgeQuote),
+    /// Not asked: the trade already loses before bridging, a bridge can only add cost.
+    NotAsked,
+    /// LI.FI gave no usable quote; the trade's numbers exclude the bridge.
+    Failed(String),
+}
+
+/// One trade size, fully valued.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trade {
+    pub size_usd: u64,
+    /// Low pool's quote token → asset.
+    pub buy: Swap,
+    /// Asset (on the high chain) → high pool's quote token.
+    pub sell: Swap,
+    pub bridge: Bridge,
+    pub in_usd: UsdPrice,
+    pub out_usd: UsdPrice,
+    /// `None` when that chain's gas could not be priced; the reason is in `notes`.
+    pub gas_low_usd: Option<UsdPrice>,
+    pub gas_high_usd: Option<UsdPrice>,
+    /// `out_usd − in_usd −` every known cost (gas, bridge extra).
+    pub net_usd: I256,
+    /// Costs that could not be counted, for the message.
+    pub notes: Vec<String>,
+}
+
+/// Result for one deviation: the best trade, or why none could be estimated.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Estimate {
+    /// Smallest and largest size tried, whole USD.
+    pub sizes: (u64, u64),
+    pub result: Result<Trade, String>,
+}
+
+/// Token base units worth `usd` whole USD at `token_usd` (USD ×10^18 per whole token). Rounded down;
+/// `None` for a zero price or overflow.
+pub fn usd_to_amount(usd: u64, token_usd: UsdPrice, decimals: u8) -> Option<U256> {
+    if token_usd.is_zero() {
+        return None;
+    }
+    let num = U512::from(usd) * U512::from(one_usd()) * pow10(decimals);
+    U256::uint_try_from(num / U512::from(token_usd)).ok()
+}
+
+/// USD ×10^18 value of `amount` base units at `token_usd`. Rounded down; saturates on overflow.
+pub fn amount_to_usd(amount: U256, decimals: u8, token_usd: UsdPrice) -> UsdPrice {
+    let usd = U512::from(amount) * U512::from(token_usd) / pow10(decimals);
+    UsdPrice::uint_try_from(usd).unwrap_or(UsdPrice::MAX)
+}
+
+/// The same token amount in another decimals (the asset can differ per chain). Rounded down.
+pub fn rescale(amount: U256, from_decimals: u8, to_decimals: u8) -> U256 {
+    let scaled = U512::from(amount) * pow10(to_decimals) / pow10(from_decimals);
+    U256::uint_try_from(scaled).unwrap_or(U256::MAX)
+}
+
+/// Average fill price, USD ×10^18 per whole asset: `usd` paid or received for `amount` base units.
+pub fn fill_price_usd(usd: UsdPrice, amount: U256, decimals: u8) -> Option<UsdPrice> {
+    if amount.is_zero() {
+        return None;
+    }
+    UsdPrice::uint_try_from(U512::from(usd) * pow10(decimals) / U512::from(amount)).ok()
+}
+
+/// `(price − reference) / reference` in bp100 (percent × 10^4), signed, truncated toward zero.
+pub fn diff_bp100(price: UsdPrice, reference: UsdPrice) -> Option<I256> {
+    if reference.is_zero() {
+        return None;
+    }
+    let abs = price.abs_diff(reference) * U256::from(1_000_000u64) / reference;
+    Some(if price >= reference {
+        signed(abs)
+    } else {
+        -signed(abs)
+    })
+}
+
+/// `true` when the quoter stopped at the price limit, i.e. the pool could not absorb the whole input.
+pub fn hit_price_limit(sqrt_price_after: U256) -> bool {
+    let max = U256::from_str_radix(MAX_SQRT_RATIO, 10).expect("valid constant");
+    sqrt_price_after <= U256::from(MIN_SQRT_RATIO + 1) || sqrt_price_after >= max - U256::from(1u8)
+}
+
+/// Value one size: both swaps in USD, minus the gas that could be priced.
+pub fn value_trade(
+    size_usd: u64,
+    buy: Swap,
+    sell: Swap,
+    low: &VenuePrice,
+    high: &VenuePrice,
+    gas_low_usd: Option<UsdPrice>,
+    gas_high_usd: Option<UsdPrice>,
+) -> Trade {
+    let in_usd = amount_to_usd(buy.amount_in, low.quote_token.decimals, low.quote_usd);
+    let out_usd = amount_to_usd(sell.amount_out, high.quote_token.decimals, high.quote_usd);
+    let costs = gas_low_usd.into_iter().chain(gas_high_usd);
+    Trade {
+        size_usd,
+        buy,
+        sell,
+        bridge: Bridge::NotNeeded,
+        in_usd,
+        out_usd,
+        gas_low_usd,
+        gas_high_usd,
+        net_usd: net(out_usd, in_usd, costs),
+        notes: Vec::new(),
+    }
+}
+
+/// Replace a cross-chain trade's sell leg with the one quoted on what the bridge delivers, and subtract
+/// the bridge's extra cost.
+pub fn with_bridge(trade: Trade, quote: BridgeQuote, sell: Swap, high: &VenuePrice) -> Trade {
+    let out_usd = amount_to_usd(sell.amount_out, high.quote_token.decimals, high.quote_usd);
+    let costs = [trade.gas_low_usd, trade.gas_high_usd, Some(quote.extra_usd)];
+    Trade {
+        sell,
+        out_usd,
+        net_usd: net(out_usd, trade.in_usd, costs.into_iter().flatten()),
+        bridge: Bridge::Quoted(quote),
+        ..trade
+    }
+}
+
+/// Highest `net_usd`; on a tie the smaller size (listed first) wins.
+pub fn pick_best(trades: Vec<Trade>) -> Option<Trade> {
+    trades
+        .into_iter()
+        .reduce(|best, t| if t.net_usd > best.net_usd { t } else { best })
+}
+
+fn net(out_usd: UsdPrice, in_usd: UsdPrice, costs: impl IntoIterator<Item = UsdPrice>) -> I256 {
+    costs
+        .into_iter()
+        .fold(signed(out_usd) - signed(in_usd), |n, c| n - signed(c))
+}
+
+fn signed(value: U256) -> I256 {
+    I256::try_from(value).unwrap_or(I256::MAX)
+}
+
+fn pow10(n: u8) -> U512 {
+    U512::from(10u8).pow(U512::from(n))
+}
+
+/// Shared by every estimate of one scan cycle: the cycle's config, gas per chain read at most once
+/// (FR-405), the LI.FI client and the concurrency limit (FR-407).
+pub struct Context {
+    pub config: ScanConfig,
+    pub lifi: Lifi,
+    gas: BTreeMap<String, OnceCell<Result<GasContext, String>>>,
+    permits: Semaphore,
+}
+
+impl Context {
+    pub fn new(config: ScanConfig, lifi: Lifi) -> Self {
+        let gas = config
+            .chains
+            .keys()
+            .map(|k| (k.clone(), OnceCell::new()))
+            .collect();
+        Self {
+            config,
+            lifi,
+            gas,
+            permits: Semaphore::new(MAX_CONCURRENT_ESTIMATES),
+        }
+    }
+
+    async fn gas(&self, key: &str) -> Result<GasContext, String> {
+        let chain = &self.config.chains[key];
+        self.gas[key]
+            .get_or_init(|| async {
+                fees::gas_context(chain)
+                    .await
+                    .map_err(|e| short_error(&format!("{e:#}"), chain))
+            })
+            .await
+            .clone()
+    }
+}
+
+/// Estimate executing `d`; `native_usd` maps chain key → wrapped-native USD price of this cycle.
+pub async fn estimate(
+    ctx: &Context,
+    d: &Deviation,
+    native_usd: &BTreeMap<String, UsdPrice>,
+) -> Estimate {
+    let sizes = &ctx.config.settings.trade_sizes_usd;
+    let range = (sizes[0], sizes[sizes.len() - 1]);
+    let _permit = ctx
+        .permits
+        .acquire()
+        .await
+        .expect("semaphore is never closed");
+    Estimate {
+        sizes: range,
+        result: best_trade(ctx, d, native_usd).await,
+    }
+}
+
+async fn best_trade(
+    ctx: &Context,
+    d: &Deviation,
+    native_usd: &BTreeMap<String, UsdPrice>,
+) -> Result<Trade, String> {
+    let (low, high) = (&d.low, &d.high);
+    let (low_chain, low_quoter) = side(&ctx.config, low)?;
+    let (high_chain, high_quoter) = side(&ctx.config, high)?;
+    let low_rpc = provider(low_chain)?;
+    let high_rpc = provider(high_chain)?;
+    let settings = &ctx.config.settings;
+
+    // Buy leg for every size, then the sell leg for what each buy returns (pre-bridge when cross-chain).
+    let amounts: Vec<U256> = settings
+        .trade_sizes_usd
+        .iter()
+        .map(|&size| usd_to_amount(size, low.quote_usd, low.quote_token.decimals))
+        .collect::<Option<_>>()
+        .ok_or("giá token báo giá bằng 0")?;
+    let buys = quote(&low_rpc, low_quoter, low, true, &amounts, settings)
+        .await
+        .map_err(|e| format!("quote {}: {}", low.chain_name, short_error(&e, low_chain)))?;
+    let sell_inputs: Vec<U256> = buys
+        .iter()
+        .map(|b| {
+            b.map_or(U256::ZERO, |b| {
+                rescale(
+                    b.amount_out,
+                    low.asset_token.decimals,
+                    high.asset_token.decimals,
+                )
+            })
+        })
+        .collect();
+    let sells = quote(&high_rpc, high_quoter, high, false, &sell_inputs, settings)
+        .await
+        .map_err(|e| format!("quote {}: {}", high.chain_name, short_error(&e, high_chain)))?;
+
+    let (gas_low, gas_high) = tokio::join!(ctx.gas(&low.chain_key), ctx.gas(&high.chain_key));
+    let mut notes = Vec::new();
+    let mut trades = Vec::new();
+    for ((&size, buy), sell) in settings.trade_sizes_usd.iter().zip(&buys).zip(&sells) {
+        let (Some(buy), Some(sell)) = (buy, sell) else {
+            continue;
+        };
+        let native = |v: &VenuePrice| native_usd.get(&v.chain_key).copied();
+        let g_low = gas_usd(&gas_low, native(low), low_chain, buy.pool_gas, &mut notes);
+        let g_high = gas_usd(
+            &gas_high,
+            native(high),
+            high_chain,
+            sell.pool_gas,
+            &mut notes,
+        );
+        trades.push(value_trade(size, *buy, *sell, low, high, g_low, g_high));
+    }
+    let mut best = pick_best(trades).ok_or_else(|| {
+        format!(
+            "không pool nào nhận được lệnh {} – {} USD (thiếu thanh khoản)",
+            settings.trade_sizes_usd[0],
+            settings.trade_sizes_usd[settings.trade_sizes_usd.len() - 1]
+        )
+    })?;
+    best.notes = notes;
+
+    if d.kind == DeviationKind::CrossChain {
+        best = if best.net_usd <= I256::ZERO {
+            Trade {
+                bridge: Bridge::NotAsked,
+                ..best
+            }
+        } else {
+            bridge_and_resell(
+                ctx,
+                best,
+                low,
+                high,
+                low_chain,
+                high_chain,
+                &high_rpc,
+                high_quoter,
+            )
+            .await
+        };
+    }
+    Ok(best)
+}
+
+/// The venue's chain and QuoterV2, or why it cannot be quoted.
+fn side<'a>(config: &'a ScanConfig, v: &VenuePrice) -> Result<(&'a ScanChain, Address), String> {
+    let quoter = config.venues[v.venue].quoter.ok_or_else(|| {
+        format!(
+            "{} trên {} chưa có quoter trong config",
+            v.dex, v.chain_name
+        )
+    })?;
+    Ok((&config.chains[&v.chain_key], quoter))
+}
+
+/// USD gas of one swap on `chain`, or `None` with the reason added once to `notes`.
+fn gas_usd(
+    gas: &Result<GasContext, String>,
+    native_usd: Option<UsdPrice>,
+    chain: &ScanChain,
+    pool_gas: u64,
+    notes: &mut Vec<String>,
+) -> Option<UsdPrice> {
+    let priced = match (gas, native_usd) {
+        (Ok(g), Some(native)) => {
+            fees::swap_gas_usd(pool_gas, g, native, chain.wrapped_native.decimals)
+                .ok_or_else(|| "tràn số".to_string())
+        }
+        (Err(e), _) => Err(e.clone()),
+        (_, None) => Err(format!("chưa có giá {}", chain.wrapped_native.symbol)),
+    };
+    priced
+        .map_err(|e| {
+            let note = format!("gas {}: {e}", chain.name);
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+        })
+        .ok()
+}
+
+/// Quote the bridge for the asset bought, then sell what arrives; on failure keep the pre-bridge numbers.
+#[allow(clippy::too_many_arguments)]
+async fn bridge_and_resell(
+    ctx: &Context,
+    trade: Trade,
+    low: &VenuePrice,
+    high: &VenuePrice,
+    low_chain: &ScanChain,
+    high_chain: &ScanChain,
+    high_rpc: &DynProvider,
+    high_quoter: Address,
+) -> Trade {
+    let bridged = ctx
+        .lifi
+        .quote(
+            (low_chain.chain_id, low.asset_token.address),
+            (high_chain.chain_id, high.asset_token.address),
+            trade.buy.amount_out,
+        )
+        .await;
+    let quote = match bridged {
+        Ok(q) => q,
+        Err(e) => {
+            return Trade {
+                bridge: Bridge::Failed(crate::format::first_line(&format!("{e:#}"), 120)),
+                ..trade
+            };
+        }
+    };
+    let settings = &ctx.config.settings;
+    match quote_one(
+        high_rpc,
+        high_quoter,
+        high,
+        false,
+        quote.to_amount,
+        settings,
+    )
+    .await
+    {
+        Ok(Some(sell)) => with_bridge(trade, quote, sell, high),
+        Ok(None) => Trade {
+            bridge: Bridge::Failed(format!(
+                "pool bán không nhận được {} sau cầu",
+                high.asset_token.symbol
+            )),
+            ..trade
+        },
+        Err(e) => Trade {
+            bridge: Bridge::Failed(format!("quote sau cầu: {}", short_error(&e, high_chain))),
+            ..trade
+        },
+    }
+}
+
+fn provider(chain: &ScanChain) -> Result<DynProvider, String> {
+    let url = chain
+        .rpc_url
+        .parse()
+        .map_err(|_| format!("{}: rpc_url không hợp lệ", chain.name))?;
+    Ok(ProviderBuilder::new().connect_http(url).erased())
+}
+
+/// Quote `amounts` on `v`'s pool through its QuoterV2, all in one Multicall3 batch at the latest block.
+/// `buy`: quote token → asset; else asset → quote token. A zero amount, a reverted call or a quote that
+/// hit the price limit gives `None`.
+async fn quote(
+    rpc: &DynProvider,
+    quoter: Address,
+    v: &VenuePrice,
+    buy: bool,
+    amounts: &[U256],
+    settings: &crate::scan::config::ScanSettings,
+) -> Result<Vec<Option<Swap>>, String> {
+    let (token_in, token_out) = if buy {
+        (v.quote_token.address, v.asset_token.address)
+    } else {
+        (v.asset_token.address, v.quote_token.address)
+    };
+    let calls = amounts
+        .iter()
+        .map(|&amount_in| {
+            let call = IQuoterV2::quoteExactInputSingleCall {
+                params: IQuoterV2::QuoteExactInputSingleParams {
+                    tokenIn: token_in,
+                    tokenOut: token_out,
+                    amountIn: amount_in,
+                    fee: U24::from(v.fee),
+                    sqrtPriceLimitX96: Default::default(),
+                },
+            };
+            (quoter, call.abi_encode().into())
+        })
+        .collect();
+    let run = async {
+        let block = rpc.get_block_number().await.context("eth_blockNumber")?;
+        crate::scan::fetch::multicall::<IQuoterV2::quoteExactInputSingleCall>(
+            rpc, calls, block, settings,
+        )
+        .await
+    };
+    let results: Result<_> = run.await;
+    let results = results.map_err(|e| format!("{e:#}"))?;
+    Ok(amounts
+        .iter()
+        .zip(results)
+        .map(|(&amount_in, r)| {
+            let r = r?;
+            let out_ok = !amount_in.is_zero()
+                && !r.amountOut.is_zero()
+                && !hit_price_limit(U256::from(r.sqrtPriceX96After));
+            out_ok.then(|| Swap {
+                amount_in,
+                amount_out: r.amountOut,
+                pool_gas: u64::try_from(r.gasEstimate).unwrap_or(u64::MAX),
+            })
+        })
+        .collect())
+}
+
+async fn quote_one(
+    rpc: &DynProvider,
+    quoter: Address,
+    v: &VenuePrice,
+    buy: bool,
+    amount: U256,
+    settings: &crate::scan::config::ScanSettings,
+) -> Result<Option<Swap>, String> {
+    Ok(quote(rpc, quoter, v, buy, &[amount], settings)
+        .await?
+        .pop()
+        .flatten())
+}
+
+/// First line of an error, RPC URL (may hold an API key) replaced by `<rpc_url>`.
+fn short_error(text: &str, chain: &ScanChain) -> String {
+    crate::format::first_line(&crate::scan::redact_url(text, &chain.rpc_url), 120)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::valuation::test_token;
+
+    fn usd(whole: u64) -> UsdPrice {
+        U256::from(whole) * one_usd()
+    }
+
+    fn e(n: u8) -> U256 {
+        U256::from(10u8).pow(U256::from(n))
+    }
+
+    #[test]
+    fn usd_amount_conversions_round_down() {
+        // 1,000 USD of a 6-decimal stable at 1 USD = 1,000 × 10^6.
+        assert_eq!(
+            usd_to_amount(1_000, usd(1), 6),
+            Some(U256::from(1_000u64) * e(6))
+        );
+        // 100 USD of WETH at 3,000 USD = 0.0333… WETH, floored at 18 decimals.
+        assert_eq!(
+            usd_to_amount(100, usd(3_000), 18),
+            Some(U256::from(33_333_333_333_333_333u64))
+        );
+        assert_eq!(usd_to_amount(100, U256::ZERO, 18), None);
+        // 0.5 WETH × 3,000 USD = 1,500 USD; 1 base unit of a 6-decimal token at 1 USD = 10^12 (×10^18 USD).
+        assert_eq!(
+            amount_to_usd(e(18) / U256::from(2u8), 18, usd(3_000)),
+            usd(1_500)
+        );
+        assert_eq!(amount_to_usd(U256::from(1u8), 6, usd(1)), e(12));
+        // 7 base units of a 37-decimal token at 1 USD = 7 × 10^-19 USD → floored to 0 (×10^18 units).
+        assert_eq!(amount_to_usd(U256::from(7u8), 37, usd(1)), U256::ZERO);
+    }
+
+    #[test]
+    fn rescale_between_decimals_rounds_down() {
+        assert_eq!(
+            rescale(U256::from(1_234_567u64), 6, 18),
+            U256::from(1_234_567u64) * e(12)
+        );
+        assert_eq!(
+            rescale(U256::from(1_999_999_999_999u64), 18, 6),
+            U256::from(1u8)
+        );
+        assert_eq!(rescale(U256::from(42u8), 8, 8), U256::from(42u8));
+    }
+
+    #[test]
+    fn fill_price_and_diff() {
+        // 2,500 USD for 412.5 UNI → 6.0606… USD per UNI.
+        let fill = fill_price_usd(usd(2_500), U256::from(4_125u64) * e(17), 18).unwrap();
+        assert_eq!(fill, U256::from(6_060_606_060_606_060_606u64));
+        assert_eq!(fill_price_usd(usd(1), U256::ZERO, 18), None);
+        // 6.06 vs 6.00 → +1.00 %; 5.94 vs 6.00 → −1.00 %, truncated toward zero.
+        let p = |cents: u64| U256::from(cents) * e(16);
+        assert_eq!(
+            diff_bp100(p(606), p(600)),
+            Some(I256::try_from(10_000).unwrap())
+        );
+        assert_eq!(
+            diff_bp100(p(594), p(600)),
+            Some(I256::try_from(-10_000).unwrap())
+        );
+        assert_eq!(diff_bp100(p(1), U256::ZERO), None);
+    }
+
+    #[test]
+    fn price_limit_means_partial_fill() {
+        assert!(hit_price_limit(U256::from(MIN_SQRT_RATIO + 1)));
+        let max = U256::from_str_radix(MAX_SQRT_RATIO, 10).unwrap();
+        assert!(hit_price_limit(max - U256::from(1u8)));
+        assert!(!hit_price_limit(U256::from(1u8) << 96));
+    }
+
+    fn side(chain: &str, quote: &str, quote_decimals: u8, quote_usd: UsdPrice) -> VenuePrice {
+        VenuePrice {
+            asset: 0,
+            asset_label: "UNI".into(),
+            venue: 0,
+            chain_key: chain.into(),
+            chain_name: chain.into(),
+            dex: "Uniswap v3".into(),
+            fee: 3000,
+            pair: format!("UNI/{quote}"),
+            pool: Address::ZERO,
+            price_usd: usd(6),
+            tvl_usd: usd(1_000_000),
+            block: 1,
+            asset_token: test_token("UNI", 18),
+            quote_token: test_token(quote, quote_decimals),
+            quote_usd,
+        }
+    }
+
+    fn swap(amount_in: U256, amount_out: U256) -> Swap {
+        Swap {
+            amount_in,
+            amount_out,
+            pool_gas: 100_000,
+        }
+    }
+
+    fn signed_usd(cents: i64) -> I256 {
+        I256::try_from(cents).unwrap() * I256::try_from(10i64.pow(16)).unwrap()
+    }
+
+    #[test]
+    fn value_trade_nets_out_gas_and_mixed_quote_tokens() {
+        // Buy 1,000 USDC → 165 UNI; sell 165 UNI → 0.34 WETH at 3,000 USD = 1,020 USD; gas 3 + 2 USD.
+        let low = side("base", "USDC", 6, usd(1));
+        let high = side("ethereum", "WETH", 18, usd(3_000));
+        let buy = swap(U256::from(1_000u64) * e(6), U256::from(165u64) * e(18));
+        let sell = swap(U256::from(165u64) * e(18), U256::from(34u64) * e(16));
+        let t = value_trade(1_000, buy, sell, &low, &high, Some(usd(3)), Some(usd(2)));
+        assert_eq!(t.in_usd, usd(1_000));
+        assert_eq!(t.out_usd, usd(1_020));
+        assert_eq!(t.net_usd, signed_usd(1_500));
+        // Unknown gas is left out of the net (and named in notes by the caller).
+        let t = value_trade(1_000, buy, sell, &low, &high, None, Some(usd(2)));
+        assert_eq!(t.net_usd, signed_usd(1_800));
+        // A loss is negative.
+        let sell = swap(U256::from(165u64) * e(18), U256::from(33u64) * e(16));
+        let t = value_trade(1_000, buy, sell, &low, &high, Some(usd(3)), Some(usd(2)));
+        assert_eq!(t.net_usd, signed_usd(-1_500));
+    }
+
+    #[test]
+    fn bridge_replaces_sell_and_subtracts_extra_cost() {
+        let low = side("base", "USDC", 6, usd(1));
+        let high = side("ethereum", "USDC", 6, usd(1));
+        let buy = swap(U256::from(1_000u64) * e(6), U256::from(165u64) * e(18));
+        let pre = swap(U256::from(165u64) * e(18), U256::from(1_030u64) * e(6));
+        let t = value_trade(1_000, buy, pre, &low, &high, Some(usd(3)), Some(usd(2)));
+        let q = BridgeQuote {
+            to_amount: U256::from(164u64) * e(18),
+            extra_usd: usd(1) / U256::from(2u8),
+            tool: "Across".into(),
+            duration_secs: 60,
+        };
+        let after = swap(q.to_amount, U256::from(1_024u64) * e(6));
+        let t = with_bridge(t, q.clone(), after, &high);
+        assert_eq!(t.out_usd, usd(1_024));
+        // 1,024 − 1,000 − 3 − 2 − 0.5 = 18.5
+        assert_eq!(t.net_usd, signed_usd(1_850));
+        assert_eq!(t.sell, after);
+        assert_eq!(t.bridge, Bridge::Quoted(q));
+    }
+
+    #[test]
+    fn best_trade_is_highest_net_first_on_ties() {
+        let low = side("base", "USDC", 6, usd(1));
+        let t = |size: u64, out: u64| {
+            value_trade(
+                size,
+                swap(U256::from(size) * e(6), e(18)),
+                swap(e(18), U256::from(out) * e(6)),
+                &low,
+                &low,
+                None,
+                None,
+            )
+        };
+        let best = pick_best(vec![
+            t(100, 101),
+            t(1_000, 1_010),
+            t(5_000, 5_010),
+            t(10_000, 9_000),
+        ]);
+        assert_eq!(best.unwrap().size_usd, 1_000);
+        assert_eq!(pick_best(vec![]), None);
+    }
+}

@@ -10,7 +10,7 @@ dex-spread scan [--config <PATH>] [--token-list <PATH>]... [--chains <k1,k2,…>
 | `--token-list` | built-in snapshots (research.md R1) | replace the token lists (repeatable; Token Lists JSON format) |
 | `--chains` | all configured | scan only these chain keys |
 | `--min-tvl-usd` | 50000 | minimum pool TVL on both sides |
-| `--min-spread-bps` | 50 | minimum spread (50 bps = 0.5 %) |
+| `--min-spread-bps` | 100 | minimum spread (100 bps = 1 %) |
 | `--top` | 30 | rows shown in the terminal (files always contain all reported rows) |
 | `--out` | `scans` | output folder, created if missing |
 

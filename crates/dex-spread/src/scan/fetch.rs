@@ -215,40 +215,45 @@ async fn read_pools(
 /// Run `calls` through Multicall3 `aggregate3` at `block`, `batch_size` calls per request, at most
 /// `IN_FLIGHT` requests at a time, each bounded by the timeout and retried once after 1 s. Per-call failures
 /// (revert, undecodable return) come back as `None`; a request that fails twice fails the whole call.
-async fn multicall<D: SolCall + 'static>(
+pub(crate) async fn multicall<D: SolCall + 'static>(
     provider: &DynProvider,
     calls: Vec<(Address, Bytes)>,
     block: u64,
     settings: &ScanSettings,
 ) -> Result<Vec<Option<D::Return>>> {
     let timeout = Duration::from_secs(settings.request_timeout_secs);
-    let results: Vec<Vec<Option<D::Return>>> =
-        stream::iter(calls.chunks(settings.batch_size.max(1)))
-            .map(|chunk| async move {
-                let mut last = anyhow!("no attempt");
-                for attempt in 0..2 {
-                    if attempt > 0 {
-                        // Back off once; public endpoints rate-limit bursts.
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-                    let builder = provider
-                        .multicall()
-                        .dynamic::<D>()
-                        .extend_calls(chunk.iter().map(|(target, input)| {
-                            CallItem::<D>::new(*target, input.clone()).with_failure_allowed()
-                        }))
-                        .block(block.into());
-                    match tokio::time::timeout(timeout, builder.aggregate3()).await {
-                        Ok(Ok(out)) => return Ok(out.into_iter().map(Result::ok).collect()),
-                        Ok(Err(e)) => last = e.into(),
-                        Err(_) => last = anyhow!("timeout after {}s", timeout.as_secs()),
-                    }
+    // Owned chunks: a closure over borrowed slices is not `Send` for every lifetime, which breaks
+    // callers inside `tokio::spawn`.
+    let chunks: Vec<Vec<(Address, Bytes)>> = calls
+        .chunks(settings.batch_size.max(1))
+        .map(<[_]>::to_vec)
+        .collect();
+    let results: Vec<Vec<Option<D::Return>>> = stream::iter(chunks)
+        .map(|chunk| async move {
+            let mut last = anyhow!("no attempt");
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    // Back off once; public endpoints rate-limit bursts.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-                Err(last)
-            })
-            .buffered(IN_FLIGHT)
-            .try_collect()
-            .await?;
+                let builder = provider
+                    .multicall()
+                    .dynamic::<D>()
+                    .extend_calls(chunk.iter().map(|(target, input)| {
+                        CallItem::<D>::new(*target, input.clone()).with_failure_allowed()
+                    }))
+                    .block(block.into());
+                match tokio::time::timeout(timeout, builder.aggregate3()).await {
+                    Ok(Ok(out)) => return Ok(out.into_iter().map(Result::ok).collect()),
+                    Ok(Err(e)) => last = e.into(),
+                    Err(_) => last = anyhow!("timeout after {}s", timeout.as_secs()),
+                }
+            }
+            Err(last)
+        })
+        .buffered(IN_FLIGHT)
+        .try_collect()
+        .await?;
     Ok(results.into_iter().flatten().collect())
 }
 

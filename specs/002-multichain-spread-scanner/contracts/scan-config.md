@@ -3,7 +3,7 @@
 ```toml
 [settings]
 min_tvl_usd = 50000
-min_spread_bps = 50
+min_spread_bps = 100
 suspect_spread_bps = 5000
 top = 30
 out_dir = "scans"

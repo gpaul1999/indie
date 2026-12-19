@@ -35,7 +35,7 @@ cargo run --release -p dex-spread -- scan --config my-scan.toml --token-list my.
 | `--token-list <PATH>` (repeatable) | built-in snapshots | replace the token universe (Token Lists JSON) |
 | `--chains <k1,k2>` | all | scan only these chain keys |
 | `--min-tvl-usd <USD>` | 50000 | minimum pool TVL on **both** sides |
-| `--min-spread-bps <BPS>` | 50 (0.5 %) | minimum spread |
+| `--min-spread-bps <BPS>` | 100 (1 %) | minimum spread |
 | `--top <N>` | 30 | rows printed; the files always contain every row |
 | `--out <DIR>` | `scans` | output folder |
 
@@ -73,11 +73,23 @@ of its chains have been read, without waiting for the whole scan. Every cycle se
 thresholds again; there is no deduplication. The thresholds are the scan's `min_spread_bps` and
 `min_tvl_usd`, and suspect rows are included.
 
-A short follow-up message gives a best-effort cost to actually execute the deviation: for a
-same-chain pair, gas for 2 swaps (buy + sell) at the chain's current gas price; for a cross-chain
-pair, gas for one swap on each chain plus a bridge-fee quote (LI.FI, for a reference transfer of
-$1,000 USDC — real bridge fees can depend on amount). Either lookup failing just skips that part,
-or the whole follow-up, without affecting the deviation alert itself.
+Each alert gets a reply with the **estimated profit of executing it** (buy on the cheaper pool, bridge
+if the chains differ, sell on the dearer pool), built from live quotes rather than the spot price:
+
+- **Swaps, slippage included**: each pool's own QuoterV2 (`quoteExactInputSingle`, the simulation DEX
+  interfaces use for "you receive"), for every size in `settings.trade_sizes_usd` (default 100 → 100,000
+  USD); the reply shows the most profitable size, the amounts in and out and the fill price vs the spot
+  price. A size the pool cannot fill (quote hits the price limit) is skipped.
+- **Gas**: the quoter's gas estimate + 65,000 for router/token transfers, at the chain's `eth_gasPrice`;
+  on Base/Optimism (`l1_fee = "op_stack"`) and Arbitrum (`l1_fee = "arbitrum"`) plus the L1 data fee
+  read from the chain's own oracle.
+- **Bridge** (cross-chain only, and only when the trade is still profitable before it): a LI.FI quote for
+  the exact amount bought (`li.quest`, cheapest route); the sell leg is quoted again with what arrives,
+  and LI.FI's gas and not-already-deducted fees are subtracted. Optional `LIFI_API_KEY` raises its rate limit.
+
+A cost that cannot be priced is never counted as zero: the reply names it ("⚠ Chưa tính …") and marks the
+result "chưa đủ chi phí". The estimate never delays or changes the alert itself. Quotes are taken at the
+latest block, a few seconds after the alert's block. Details: `specs/004-execution-profit/`.
 
 1. In Telegram, open **@BotFather** → `/newbot` → copy the token.
 2. Send any message to your new bot, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` in a browser

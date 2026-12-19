@@ -161,27 +161,30 @@ fn price_chain(
     let native = valuation::native_usd(pools, chain);
     let mut by_venue: BTreeMap<(usize, usize), Vec<VenuePrice>> = BTreeMap::new();
     for p in pools.iter().filter(|p| p.asset != valuation::NATIVE_ONLY) {
-        let quote_usd = valuation::quote_usd(&p.quote, chain, native);
-        match valuation::value_pool(p, quote_usd) {
-            Ok((price_usd, tvl_usd)) => {
-                by_venue
-                    .entry((p.asset, p.venue))
-                    .or_default()
-                    .push(VenuePrice {
-                        asset: p.asset,
-                        asset_label: assets[p.asset].label.clone(),
-                        venue: p.venue,
-                        chain_key: key.to_string(),
-                        chain_name: chain.name.clone(),
-                        dex: venues[p.venue].name.clone(),
-                        fee: p.fee,
-                        pair: format!("{}/{}", p.asset_token.symbol, p.quote.symbol),
-                        pool: p.address,
-                        price_usd,
-                        tvl_usd,
-                        block,
-                    })
-            }
+        let valued = valuation::quote_usd(&p.quote, chain, native)
+            .ok_or(valuation::NO_QUOTE_PRICE)
+            .and_then(|q| valuation::value_pool(p, Some(q)).map(|v| (v, q)));
+        match valued {
+            Ok(((price_usd, tvl_usd), quote_usd)) => by_venue
+                .entry((p.asset, p.venue))
+                .or_default()
+                .push(VenuePrice {
+                    asset: p.asset,
+                    asset_label: assets[p.asset].label.clone(),
+                    venue: p.venue,
+                    chain_key: key.to_string(),
+                    chain_name: chain.name.clone(),
+                    dex: venues[p.venue].name.clone(),
+                    fee: p.fee,
+                    pair: format!("{}/{}", p.asset_token.symbol, p.quote.symbol),
+                    pool: p.address,
+                    price_usd,
+                    tvl_usd,
+                    block,
+                    asset_token: p.asset_token.clone(),
+                    quote_token: p.quote.clone(),
+                    quote_usd,
+                }),
             Err(reason) => *dropped.entry(reason.to_string()).or_default() += 1,
         }
     }
@@ -244,12 +247,14 @@ mod tests {
             // 24 decimals (not realistic for USDC) keeps the "raw price 1" trick below value_pool's
             // sanity cap on implausible prices; the test only cares about relative values.
             stables: vec![token("USDC", 0x60, 24)],
+            l1_fee: None,
         };
         let venues = [Venue {
             name: "Uniswap v3".into(),
             kind: DexKind::UniswapV3,
             chain: "ethereum".into(),
             factory: Address::with_last_byte(0xff),
+            quoter: None,
         }];
         let (weth, usdc, uni) = (
             chain.wrapped_native.clone(),
@@ -292,6 +297,10 @@ mod tests {
         assert_eq!(prices[0].asset, 0);
         // UNI = 1 WETH, WETH priced from the native-only pool (raw price 1, so a tiny but nonzero USD).
         assert_eq!(prices[0].price_usd, U256::from(10u8).pow(U256::from(12u8)));
+        // What a profit estimate needs to quote and value the swap (specs/004).
+        assert_eq!(prices[0].asset_token, uni);
+        assert_eq!(prices[0].quote_token, weth);
+        assert_eq!(prices[0].quote_usd, U256::from(10u8).pow(U256::from(12u8)));
     }
 
     #[test]
@@ -304,12 +313,14 @@ mod tests {
             // 24 decimals (not realistic for USDC) keeps the "raw price 1" trick below value_pool's
             // sanity cap on implausible prices; the test only cares about relative values.
             stables: vec![token("USDC", 0x60, 24)],
+            l1_fee: None,
         };
         let venue = |name: &str| Venue {
             name: name.into(),
             kind: DexKind::UniswapV3,
             chain: "ethereum".into(),
             factory: Address::with_last_byte(0xff),
+            quoter: None,
         };
         let venues = [venue("Uniswap v3"), venue("PancakeSwap v3")];
         let weth = chain.wrapped_native.clone();
