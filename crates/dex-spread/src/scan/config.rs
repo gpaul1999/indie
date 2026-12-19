@@ -75,7 +75,7 @@ impl ScanConfig {
     /// Replace each chain's `rpc_url` with `RPC_URL_<CHAIN KEY UPPERCASED>` when that variable is set.
     pub fn apply_rpc_overrides(&mut self, env: impl Fn(&str) -> Option<String>) {
         for (key, chain) in &mut self.chains {
-            if let Some(url) = env(&format!("RPC_URL_{}", key.to_uppercase())) {
+            if let Some(url) = env(&crate::config::rpc_env_var(key)) {
                 chain.rpc_url = url;
             }
         }

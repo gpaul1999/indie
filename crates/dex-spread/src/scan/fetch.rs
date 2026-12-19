@@ -14,7 +14,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 
 use super::config::{ScanChain, ScanSettings};
 use super::tokens::Asset;
-use super::valuation::PoolState;
+use super::valuation::{NATIVE_ONLY, PoolState};
 use crate::config::{DexKind, Token, Venue};
 use crate::dex::{IERC20, IPancakeV3Pool, IUniswapV3Pool, IV3Factory};
 
@@ -31,6 +31,8 @@ pub struct ChainFetch {
     pub pools_found: usize,
     pub pools: Vec<PoolState>,
     pub dropped: BTreeMap<String, usize>,
+    /// The pinned read failed once and was repeated at a fresh block.
+    pub read_retried: bool,
 }
 
 struct Found {
@@ -59,20 +61,25 @@ pub async fn fetch_chain(
         .collect();
 
     // Discovery at `latest`.
-    let mut tokens = 0;
+    let listed: Vec<(usize, &Token)> = assets
+        .iter()
+        .filter_map(|a| a.members.get(&chain.chain_id).map(|t| (a.id, t)))
+        .collect();
+    let tokens = listed.len();
+    // Without a listed wrapped native nothing would price the native quote; discover its stable pools.
+    let native_only = (!listed
+        .iter()
+        .any(|(_, t)| t.address == chain.wrapped_native.address))
+    .then_some((NATIVE_ONLY, &chain.wrapped_native));
     let mut candidates = Vec::new();
-    for asset in assets {
-        let Some(token) = asset.members.get(&chain.chain_id) else {
-            continue;
-        };
-        tokens += 1;
+    for (asset, token) in listed.into_iter().chain(native_only) {
         for &(venue_idx, venue) in venues {
             for quote in quotes.iter().filter(|q| q.address != token.address) {
                 for &fee in venue.kind.fee_tiers() {
                     candidates.push(Found {
                         venue: venue_idx,
                         kind: venue.kind,
-                        asset: asset.id,
+                        asset,
                         asset_token: token.clone(),
                         quote: (*quote).clone(),
                         fee,
@@ -113,9 +120,11 @@ pub async fn fetch_chain(
 
     // Pinned reads; one retry at a fresh block (e.g. state pruned on a non-archive node).
     let mut block = provider.get_block_number().await?;
+    let mut read_retried = false;
     let read = match read_pools(provider, &found, block, settings).await {
         Ok(read) => read,
         Err(first) => {
+            read_retried = true;
             block = provider.get_block_number().await?;
             progress(format!(
                 "read failed ({}); retrying at block {}",
@@ -152,6 +161,7 @@ pub async fn fetch_chain(
         pools_found: found.len(),
         pools: states,
         dropped,
+        read_retried,
     })
 }
 

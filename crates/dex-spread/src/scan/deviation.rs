@@ -4,6 +4,8 @@ use alloy::primitives::U256;
 
 use super::config::ScanSettings;
 use super::valuation::VenuePrice;
+use crate::price::one_usd;
+use crate::spread::{bps_to_bp100, spread_bp100};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviationKind {
@@ -32,10 +34,9 @@ pub struct Deviation {
 
 /// One row per unordered pair of venue prices of the same asset, filtered and sorted (data-model.md).
 pub fn deviations(prices: &[VenuePrice], settings: &ScanSettings) -> Vec<Deviation> {
-    let e18 = U256::from(10u8).pow(U256::from(18u8));
-    let min_tvl = U256::from(settings.min_tvl_usd) * e18;
-    let min_spread = U256::from(settings.min_spread_bps) * U256::from(100u8);
-    let suspect_above = U256::from(settings.suspect_spread_bps) * U256::from(100u8);
+    let min_tvl = U256::from(settings.min_tvl_usd) * one_usd();
+    let min_spread = bps_to_bp100(settings.min_spread_bps);
+    let suspect_above = bps_to_bp100(settings.suspect_spread_bps);
 
     let mut out = Vec::new();
     for (i, x) in prices.iter().enumerate() {
@@ -49,11 +50,12 @@ pub fn deviations(prices: &[VenuePrice], settings: &ScanSettings) -> Vec<Deviati
             } else {
                 (y, x)
             };
-            if low.price_usd.is_zero() || low.tvl_usd < min_tvl || high.tvl_usd < min_tvl {
+            if low.tvl_usd < min_tvl || high.tvl_usd < min_tvl {
                 continue;
             }
-            let spread_bp100 =
-                (high.price_usd - low.price_usd) * U256::from(1_000_000u64) / low.price_usd;
+            let Some(spread_bp100) = spread_bp100(low.price_usd, high.price_usd) else {
+                continue;
+            };
             if spread_bp100 < min_spread {
                 continue;
             }

@@ -26,7 +26,8 @@ Telegram as soon as it is known, so nobody has to watch the service.
   apply without restart; an invalid edit is logged and the last valid config is kept. At startup an invalid config
   exits 2.
 - **FR-305**: Credentials only from environment: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`; missing → exit 2. The token
-  never appears in logs (request errors are logged without URL).
+  never appears in logs (request errors are logged without URL). Optional `TELEGRAM_API_URL` replaces the Bot API
+  base URL (self-hosted server, tests).
 - **FR-306**: Telegram failures never stop the job: HTTP 429 waits `retry_after` and retries (up to 3 attempts), other
   errors are logged to stderr. Messages are paced ≥ 1.1 s apart (Telegram per-chat limit). Deviation messages
   still queued when the next cycle starts are dropped (that cycle resends them) and one notice reports the count,
@@ -49,6 +50,11 @@ Read-only (Constitution VI) is unchanged: Telegram is an outbound HTTPS notifica
   `--once` reasons; `watch` takes only `--config`/`--token-list` (CLI values no longer shadow file edits on
   reload); stale-cycle messages dropped with a notice (`notify::run_sender`); unused tokio `signal` feature removed
 - [X] T309 Redact RPC URLs (API keys) from chain error reasons — they now reach journald logs (`redact_url`, `src/scan/mod.rs`)
+- [X] T311 Minor review fixes (2026-12-19): shared helpers `format::first_line`, `spread::{spread_bp100, bps_to_bp100}`,
+  `price::one_usd`, `config::rpc_env_var` replace duplicated code; startup message lists suspect threshold and
+  interval in giây when not whole minutes (`notify::format_startup`); `coverage.read_retried` in terminal + JSON;
+  wrapped-native/stable pools discovered even when no token list holds the wrapped native (`NATIVE_ONLY`);
+  `sqrt_price_to_usd` → `sqrt_price_to_quote`; named consts for HTTP timeout and default `retry_after`; plan.md
 - [ ] T308 Live run with a real bot on the user's machine (pending user)
 
 ## Validation log
@@ -59,3 +65,4 @@ Read-only (Constitution VI) is unchanged: Telegram is an outbound HTTPS notifica
 | 2026-12-19 | Missing `TELEGRAM_*` env / `--chains solana` | exit 2 with message |
 | 2026-12-19 | `RPC_URL_POLYGON=http://127.0.0.1:9/?apikey=SECRET … scan` | reason shows `<rpc_url>`, `SECRET` absent from stderr and JSON |
 | 2026-12-19 | After review fixes: `--once` with `RPC_URL_ETHEREUM=…?apikey=SECRET` on a closed port; `watch --config` (2-chain file) on anvil + mock Bot API with `apikey=SECRET` in the Ethereum URL | `--once` rows show `<rpc_url>`; watch sent start + 3 deviations (3.03 %, 2.00 %, 1.01 %); `SECRET` absent from all output; `watch --min-spread-bps` rejected by the CLI |
+| 2026-12-19 | After minor fixes (T311): anvil chains + token list with UNI only (no WETH) via `scan --token-list`; `watch --config` on anvil + mock Bot API, `apikey=SECRET` in the Ethereum URL | scan: UNI/WETH pools priced through the WETH/USDC pool discovered as native-only, the same 3 deviations, WETH not reported, `read_retried: false` in JSON; watch start message lists the suspect threshold (`mỗi 1 phút … suspect > 50.00%`), 3 deviations 1.1 s apart; `SECRET` and the token absent from output |

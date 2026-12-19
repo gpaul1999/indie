@@ -4,7 +4,7 @@ use alloy::primitives::{Address, U256, U512, ruint::UintTryFrom};
 
 use super::config::ScanChain;
 use crate::config::Token;
-use crate::price::{USD_DECIMALS, UsdPrice, sqrt_price_to_usd};
+use crate::price::{USD_DECIMALS, UsdPrice, one_usd, sqrt_price_to_quote};
 
 /// A pool read at the chain's pinned block (data-model.md PoolCandidate after reads).
 #[derive(Debug, Clone)]
@@ -43,13 +43,17 @@ pub struct VenuePrice {
     pub block: u64,
 }
 
+/// `PoolState.asset` of a wrapped-native/stable pool read only to price the wrapped native, because no
+/// asset from the token lists holds it on that chain (custom `--token-list`). Never becomes a VenuePrice.
+pub const NATIVE_ONLY: usize = usize::MAX;
+
 pub const NO_QUOTE_PRICE: &str = "no quote price";
 pub const ZERO_LIQUIDITY: &str = "zero liquidity";
 pub const OVERFLOW: &str = "overflow";
 
 /// Asset price in quote units ×10^18; `None` for an uninitialized pool.
 pub fn pool_price_in_quote(p: &PoolState) -> Option<U256> {
-    sqrt_price_to_usd(
+    sqrt_price_to_quote(
         p.sqrt_price_x96,
         p.asset_is_token0(),
         p.asset_token.decimals,
@@ -98,10 +102,6 @@ pub fn value_pool(
         return Err(ZERO_LIQUIDITY);
     }
     Ok((price, tvl))
-}
-
-fn one_usd() -> UsdPrice {
-    U256::from(10u8).pow(U256::from(USD_DECIMALS))
 }
 
 /// Highest TVL; ties → lower fee tier, then lower pool address.

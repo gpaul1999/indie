@@ -24,6 +24,16 @@ pub struct SpreadSummary {
     pub spread_bp100: Option<U256>,
 }
 
+/// `(hi − lo) · 10^6 / lo` = percent × 10^4 (bp100); `None` when `lo` is zero.
+pub fn spread_bp100(lo: UsdPrice, hi: UsdPrice) -> Option<U256> {
+    (!lo.is_zero()).then(|| (hi - lo) * U256::from(1_000_000u64) / lo)
+}
+
+/// Basis points (config unit, 1 bps = 0.01 %) → bp100 (result unit, percent × 10^4).
+pub fn bps_to_bp100(bps: u32) -> U256 {
+    U256::from(bps) * U256::from(100u8)
+}
+
 /// Summarize one asset's observations, given in config (venue) order. Only `Fresh` counts.
 pub fn summarize(observations: &[&Observation]) -> SpreadSummary {
     let mut min: Option<(usize, UsdPrice)> = None;
@@ -43,9 +53,7 @@ pub fn summarize(observations: &[&Observation]) -> SpreadSummary {
         }
     }
     let spread_bp100 = match (min, max) {
-        (Some((_, lo)), Some((_, hi))) if fresh >= 2 && !lo.is_zero() => {
-            Some((hi - lo) * U256::from(1_000_000u64) / lo)
-        }
+        (Some((_, lo)), Some((_, hi))) if fresh >= 2 => spread_bp100(lo, hi),
         _ => None,
     };
     SpreadSummary {
@@ -120,5 +128,17 @@ mod tests {
                 spread_bp100: None
             }
         );
+    }
+
+    #[test]
+    fn spread_and_bps_units() {
+        assert_eq!(
+            spread_bp100(usd(1, 0), usd(1, 1)),
+            Some(U256::from(10_000u64))
+        );
+        assert_eq!(spread_bp100(usd(2, 0), usd(2, 0)), Some(U256::ZERO));
+        assert_eq!(spread_bp100(U256::ZERO, usd(1, 0)), None);
+        assert_eq!(bps_to_bp100(50), U256::from(5_000u64));
+        assert_eq!(bps_to_bp100(0), U256::ZERO);
     }
 }

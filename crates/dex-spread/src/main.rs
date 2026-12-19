@@ -160,7 +160,8 @@ async fn query(
         },
         Ok(Ok(None)) => Observation::NoPool,
         Ok(Err(e)) => Observation::Unavailable {
-            reason: short_reason(&scan::redact_url(&e.to_string(), rpc_url)),
+            // At most 60 characters so the table stays readable.
+            reason: format::first_line(&scan::redact_url(&e.to_string(), rpc_url), 60),
         },
         Err(_) => Observation::Unavailable {
             reason: "timeout".into(),
@@ -168,20 +169,17 @@ async fn query(
     }
 }
 
-/// First line of the error, at most 60 characters, so the table stays readable.
-fn short_reason(text: &str) -> String {
-    let line = text.lines().next().unwrap_or_default();
-    match line.char_indices().nth(60) {
-        Some((cut, _)) => format!("{}…", &line[..cut]),
-        None => line.to_string(),
-    }
+fn header() -> String {
+    header_at(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    )
 }
 
-fn header() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-        % 86_400;
+/// `Updated HH:MM:SS UTC` for a Unix time in seconds.
+fn header_at(unix_secs: u64) -> String {
+    let secs = unix_secs % 86_400;
     format!(
         "Updated {:02}:{:02}:{:02} UTC",
         secs / 3600,
@@ -270,6 +268,7 @@ fn load_scan_inputs(
 }
 
 const TELEGRAM_API: &str = "https://api.telegram.org";
+const TELEGRAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Telegram allows about one message per second per chat.
 const TELEGRAM_MESSAGE_GAP: Duration = Duration::from_millis(1100);
 
@@ -294,7 +293,7 @@ async fn run_watch(args: WatchArgs) -> i32 {
         }
     };
     let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .timeout(TELEGRAM_REQUEST_TIMEOUT)
         .build()
     {
         Ok(c) => c,
@@ -319,16 +318,7 @@ async fn run_watch(args: WatchArgs) -> i32 {
     ));
     let always = |text: String| notify::Outgoing { cycle: None, text };
 
-    let s = &config.settings;
-    let _ = tx.send(always(format!(
-        "dex-spread watch đã chạy: {} chain ({}), {} venue, mỗi {} phút, báo khi lệch ≥ {} và TVL ≥ {} USD hai bên.",
-        config.chains.len(),
-        config.chains.keys().cloned().collect::<Vec<_>>().join(", "),
-        config.venues.len(),
-        s.watch_interval_secs / 60,
-        format::format_spread(Some(alloy::primitives::U256::from(s.min_spread_bps) * alloy::primitives::U256::from(100u8))),
-        format::group_thousands(&s.min_tvl_usd.to_string()),
-    )));
+    let _ = tx.send(always(notify::format_startup(&config)));
 
     let mut n = 0;
     loop {
@@ -408,5 +398,12 @@ mod tests {
             Args::try_parse_from(["dex-spread", "scan", "--min-spread-bps", "10", "--top", "5"])
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn header_shows_utc_time_of_day() {
+        assert_eq!(header_at(0), "Updated 00:00:00 UTC");
+        assert_eq!(header_at(3_661), "Updated 01:01:01 UTC");
+        assert_eq!(header_at(86_400 * 20_000 + 86_399), "Updated 23:59:59 UTC");
     }
 }

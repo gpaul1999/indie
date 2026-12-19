@@ -7,9 +7,14 @@ pub type UsdPrice = U256;
 
 pub const USD_DECIMALS: u8 = 18;
 
-/// USD price of 1 asset unit from a v3 pool's `sqrtPriceX96`.
+/// 1 USD as `UsdPrice` (10^18).
+pub fn one_usd() -> UsdPrice {
+    U256::from(10u8).pow(U256::from(USD_DECIMALS))
+}
+
+/// Price of 1 asset unit in quote units ×10^18 from a v3 pool's `sqrtPriceX96` (USD when the quote is a stable).
 /// `None` when `sqrt_price_x96` is zero (uninitialized pool).
-pub fn sqrt_price_to_usd(
+pub fn sqrt_price_to_quote(
     sqrt_price_x96: U256,
     asset_is_token0: bool,
     asset_decimals: u8,
@@ -55,7 +60,7 @@ mod tests {
 
     fn assert_close(price: u64, asset_is_token0: bool, da: u8, dq: u8) {
         let sqrt = sqrt_x96_for(price, asset_is_token0, da, dq);
-        let got = sqrt_price_to_usd(sqrt, asset_is_token0, da, dq).unwrap();
+        let got = sqrt_price_to_quote(sqrt, asset_is_token0, da, dq).unwrap();
         let expected = U256::from(price) * U256::from(10u8).pow(U256::from(USD_DECIMALS));
         let diff = if got > expected {
             got - expected
@@ -94,12 +99,17 @@ mod tests {
     #[test]
     fn exact_one_to_one() {
         // sqrtPriceX96 = 2^96 means raw price 1; equal decimals → exactly 1 USD.
-        let one = sqrt_price_to_usd(U256::from(1u8) << 96, true, 6, 6).unwrap();
+        let one = sqrt_price_to_quote(U256::from(1u8) << 96, true, 6, 6).unwrap();
         assert_eq!(one, U256::from(10u8).pow(U256::from(18u8)));
     }
 
     #[test]
     fn zero_sqrt_price_is_none() {
-        assert_eq!(sqrt_price_to_usd(U256::ZERO, false, 18, 6), None);
+        assert_eq!(sqrt_price_to_quote(U256::ZERO, false, 18, 6), None);
+    }
+
+    #[test]
+    fn one_usd_is_ten_to_the_eighteen() {
+        assert_eq!(one_usd(), U256::from(1_000_000_000_000_000_000u64));
     }
 }

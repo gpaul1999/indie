@@ -82,6 +82,11 @@ pub enum DexKind {
     PancakeV3,
 }
 
+/// Name of the environment variable that overrides a chain's RPC URL: `RPC_URL_<KEY UPPERCASED>`.
+pub fn rpc_env_var(chain_key: &str) -> String {
+    format!("RPC_URL_{}", chain_key.to_uppercase())
+}
+
 impl Config {
     pub fn from_toml(text: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(text)
@@ -94,7 +99,7 @@ impl Config {
     /// Replace each chain's `rpc_url` with `RPC_URL_<CHAIN KEY UPPERCASED>` when that variable is set.
     pub fn apply_rpc_overrides(&mut self, env: impl Fn(&str) -> Option<String>) {
         for (key, chain) in &mut self.chains {
-            if let Some(url) = env(&format!("RPC_URL_{}", key.to_uppercase())) {
+            if let Some(url) = env(&rpc_env_var(key)) {
                 chain.rpc_url = url;
             }
         }
@@ -133,5 +138,11 @@ mod tests {
         });
         assert_eq!(c.chains["base"].rpc_url, "http://localhost:8545");
         assert_eq!(c.chains["ethereum"].rpc_url, original_eth);
+    }
+
+    #[test]
+    fn rpc_env_var_name() {
+        assert_eq!(rpc_env_var("polygon"), "RPC_URL_POLYGON");
+        assert_eq!(rpc_env_var("bnb"), "RPC_URL_BNB");
     }
 }

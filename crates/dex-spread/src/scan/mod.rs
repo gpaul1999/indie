@@ -108,7 +108,8 @@ async fn scan_chain(
     {
         Ok(f) => f,
         Err(e) => {
-            let reason = first_line(&redact_url(&e.to_string(), &chain.rpc_url));
+            let reason =
+                crate::format::first_line(&redact_url(&e.to_string(), &chain.rpc_url), 120);
             progress(format!("skipped: {reason}"));
             coverage.status = ChainStatus::Skipped(reason);
             return (coverage, Vec::new());
@@ -120,6 +121,7 @@ async fn scan_chain(
     coverage.pools_found = fetched.pools_found;
     coverage.pools_read = fetched.pools.len();
     coverage.dropped = fetched.dropped;
+    coverage.read_retried = fetched.read_retried;
     let prices = price_chain(
         key,
         chain,
@@ -150,7 +152,7 @@ fn price_chain(
 ) -> Vec<VenuePrice> {
     let native = valuation::native_usd(pools, chain);
     let mut by_venue: BTreeMap<(usize, usize), Vec<VenuePrice>> = BTreeMap::new();
-    for p in pools {
+    for p in pools.iter().filter(|p| p.asset != valuation::NATIVE_ONLY) {
         let quote_usd = valuation::quote_usd(&p.quote, chain, native);
         match valuation::value_pool(p, quote_usd) {
             Ok((price_usd, tvl_usd)) => {
@@ -195,15 +197,6 @@ pub(crate) fn redact_url(text: &str, rpc_url: &str) -> String {
         .fold(text.to_string(), |t, f| t.replace(f.as_str(), "<rpc_url>"))
 }
 
-/// First line of an error, at most 120 characters.
-fn first_line(text: &str) -> String {
-    let line = text.lines().next().unwrap_or_default();
-    match line.char_indices().nth(120) {
-        Some((cut, _)) => format!("{}…", &line[..cut]),
-        None => line.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use alloy::primitives::{Address, U256};
@@ -230,6 +223,64 @@ mod tests {
         let raw = "bad https://RPC.example.com?key=SECRET here";
         assert_eq!(redact_url(raw, url), "bad <rpc_url> here");
         assert_eq!(redact_url("timeout after 20s", url), "timeout after 20s");
+    }
+
+    #[test]
+    fn native_only_pool_prices_native_quotes_without_a_venue_price() {
+        let chain = ScanChain {
+            name: "Ethereum".into(),
+            chain_id: 1,
+            rpc_url: String::new(),
+            wrapped_native: token("WETH", 0x50, 18),
+            stables: vec![token("USDC", 0x60, 6)],
+        };
+        let venues = [Venue {
+            name: "Uniswap v3".into(),
+            kind: DexKind::UniswapV3,
+            chain: "ethereum".into(),
+            factory: Address::with_last_byte(0xff),
+        }];
+        let (weth, usdc, uni) = (
+            chain.wrapped_native.clone(),
+            chain.stables[0].clone(),
+            token("UNI", 0x20, 18),
+        );
+        let assets = [Asset {
+            id: 0,
+            label: "UNI".into(),
+            members: BTreeMap::from([(1, uni.clone())]),
+        }];
+        let e = |n: u8| U256::from(10u8).pow(U256::from(n));
+        let state = |asset, a: &Token, q: &Token, n: u8, bal_a, bal_q| PoolState {
+            venue: 0,
+            asset,
+            asset_token: a.clone(),
+            quote: q.clone(),
+            fee: 500,
+            address: Address::with_last_byte(n),
+            sqrt_price_x96: U256::from(1u8) << 96,
+            bal_asset: bal_a,
+            bal_quote: bal_q,
+        };
+        let pools = [
+            state(valuation::NATIVE_ONLY, &weth, &usdc, 1, e(18), e(6)),
+            state(0, &uni, &weth, 2, e(18), e(18)),
+        ];
+        let mut dropped = BTreeMap::new();
+        let prices = price_chain(
+            "ethereum",
+            &chain,
+            &venues,
+            &assets,
+            &pools,
+            1,
+            &mut dropped,
+        );
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(prices.len(), 1, "only UNI gets a venue price");
+        assert_eq!(prices[0].asset, 0);
+        // UNI = 1 WETH, WETH priced from the native-only pool (10^12 USD with raw price 1).
+        assert_eq!(prices[0].price_usd, U256::from(10u8).pow(U256::from(30u8)));
     }
 
     #[test]

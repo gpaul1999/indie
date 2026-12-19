@@ -106,6 +106,15 @@ pub fn format_spread(spread_bp100: Option<U256>) -> String {
     format!("{}.{:02}%", hundredths / hundred, hundredths % hundred)
 }
 
+/// First line of `text`, cut to `max_chars` characters with `…` (error reasons in tables and logs).
+pub fn first_line(text: &str, max_chars: usize) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    match line.char_indices().nth(max_chars) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line.to_string(),
+    }
+}
+
 pub(crate) fn group_thousands(digits: &str) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
@@ -209,5 +218,14 @@ mod tests {
         assert_eq!(format_spread(Some(U256::from(50u64))), "0.01%");
         assert_eq!(format_spread(Some(U256::from(1_234_567u64))), "123.46%");
         assert_eq!(format_spread(None), "n/a");
+    }
+
+    #[test]
+    fn first_line_cuts_lines_and_length() {
+        assert_eq!(first_line("short", 60), "short");
+        assert_eq!(first_line("one\ntwo", 60), "one");
+        assert_eq!(first_line("abcdef", 3), "abc…");
+        assert_eq!(first_line("ééééé", 4), "éééé…");
+        assert_eq!(first_line("", 5), "");
     }
 }

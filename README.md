@@ -96,6 +96,7 @@ TELEGRAM_BOT_TOKEN=123456:ABC... TELEGRAM_CHAT_ID=123456789 cargo run --release 
   resends every pair still deviating. One notice says how many were dropped.
 - **Secrets**: the bot token, chat id and any RPC URL with an API key come only from environment variables.
   They never appear in logs: RPC URLs in error messages are replaced by `<rpc_url>`.
+- `TELEGRAM_API_URL` (optional) replaces `https://api.telegram.org`, e.g. for a self-hosted Bot API server or tests.
 - `watch` writes no CSV/JSON files; use `scan` for those. Progress and one summary line per cycle go to stderr.
 - **Keep it running**: on a Linux server, use the systemd unit in [`deploy/dex-spread-watch.service`](deploy/dex-spread-watch.service)
   (install steps at its top; it restarts on failure and after reboots). On a laptop, run it in `tmux`/`screen`;

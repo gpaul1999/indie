@@ -9,7 +9,7 @@ use anyhow::{Result, anyhow};
 use futures::future::try_join_all;
 
 use crate::config::{DexKind, Token, Venue};
-use crate::price::{UsdPrice, sqrt_price_to_usd};
+use crate::price::{UsdPrice, sqrt_price_to_quote};
 
 sol! {
     #[sol(rpc)]
@@ -124,7 +124,7 @@ pub async fn read_price(
                 .sqrtPriceX96
         }
     };
-    sqrt_price_to_usd(
+    sqrt_price_to_quote(
         U256::from(sqrt_price_x96),
         pool.asset_is_token0,
         asset_decimals,

@@ -9,9 +9,11 @@ use anyhow::{Result, anyhow, bail};
 use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::format::format_spread;
+use crate::format::{format_spread, group_thousands};
+use crate::scan::config::ScanConfig;
 use crate::scan::deviation::{Deviation, DeviationKind};
 use crate::scan::report::{format_usd_adaptive, format_usd_whole, venue_label};
+use crate::spread::bps_to_bp100;
 
 /// One plain-text message per deviation.
 pub fn format_deviation(d: &Deviation) -> String {
@@ -40,6 +42,28 @@ pub fn format_deviation(d: &Deviation) -> String {
     }
     m
 }
+
+/// Start message: chains, venues, interval and every alert threshold (FR-307).
+pub fn format_startup(config: &ScanConfig) -> String {
+    let s = &config.settings;
+    let every = if s.watch_interval_secs.is_multiple_of(60) {
+        format!("{} phút", s.watch_interval_secs / 60)
+    } else {
+        format!("{} giây", s.watch_interval_secs)
+    };
+    format!(
+        "dex-spread watch đã chạy: {} chain ({}), {} venue, mỗi {every}, báo khi lệch ≥ {} và TVL ≥ {} USD hai bên; đánh dấu suspect > {}.",
+        config.chains.len(),
+        config.chains.keys().cloned().collect::<Vec<_>>().join(", "),
+        config.venues.len(),
+        format_spread(Some(bps_to_bp100(s.min_spread_bps))),
+        group_thousands(&s.min_tvl_usd.to_string()),
+        format_spread(Some(bps_to_bp100(s.suspect_spread_bps))),
+    )
+}
+
+/// Wait after a 429 that carries no `retry_after`.
+const DEFAULT_RETRY_AFTER_SECS: u64 = 5;
 
 pub struct Telegram {
     client: Client,
@@ -86,7 +110,9 @@ impl Telegram {
                 return Ok(());
             }
             if status == StatusCode::TOO_MANY_REQUESTS && attempt < 3 {
-                let wait = reply["parameters"]["retry_after"].as_u64().unwrap_or(5);
+                let wait = reply["parameters"]["retry_after"]
+                    .as_u64()
+                    .unwrap_or(DEFAULT_RETRY_AFTER_SECS);
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 continue;
             }
@@ -360,5 +386,25 @@ mod tests {
         assert_eq!(texts.len(), 3, "{texts:?}");
         assert!(texts[0].contains("bỏ qua 2 tin"), "{texts:?}");
         assert_eq!(texts[1..], ["start", "new"]);
+    }
+
+    #[test]
+    fn startup_message_lists_interval_and_thresholds() {
+        let mut c = ScanConfig::default_config();
+        let m = format_startup(&c);
+        for part in [
+            "7 chain (arbitrum, avalanche, base, bnb, ethereum, optimism, polygon)",
+            "11 venue",
+            "mỗi 10 phút",
+            "lệch ≥ 0.50%",
+            "TVL ≥ 50,000 USD hai bên",
+            "suspect > 50.00%",
+        ] {
+            assert!(m.contains(part), "missing {part:?} in {m}");
+        }
+        c.settings.watch_interval_secs = 90;
+        assert!(format_startup(&c).contains("mỗi 90 giây"));
+        c.settings.watch_interval_secs = 3_600;
+        assert!(format_startup(&c).contains("mỗi 60 phút"));
     }
 }

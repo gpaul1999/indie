@@ -14,7 +14,8 @@ use super::deviation::Deviation;
 use super::tokens::Skipped;
 use super::valuation::VenuePrice;
 use crate::format::{format_price, format_spread, group_thousands};
-use crate::price::UsdPrice;
+use crate::price::{UsdPrice, one_usd};
+use crate::spread::bps_to_bp100;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChainStatus {
@@ -35,6 +36,8 @@ pub struct ChainCoverage {
     pub pools_read: usize,
     pub dropped: BTreeMap<String, usize>,
     pub assets_priced: usize,
+    /// The pinned read failed once and was redone at a fresh block (research.md R5).
+    pub read_retried: bool,
 }
 
 impl ChainCoverage {
@@ -50,6 +53,7 @@ impl ChainCoverage {
             pools_read: 0,
             dropped: BTreeMap::new(),
             assets_priced: 0,
+            read_retried: false,
         }
     }
 }
@@ -81,7 +85,7 @@ pub fn render_terminal(report: &ScanReport, top: usize) -> String {
     if report.deviations.is_empty() {
         out += &format!(
             "No deviations ≥ {} with TVL ≥ {} USD on both sides.\n",
-            format_spread(Some(U256::from(s.min_spread_bps) * U256::from(100u8))),
+            format_spread(Some(bps_to_bp100(s.min_spread_bps))),
             group_thousands(&s.min_tvl_usd.to_string())
         );
     } else {
@@ -148,6 +152,9 @@ pub fn render_terminal(report: &ScanReport, top: usize) -> String {
                     count(c.pools_read),
                     count(c.assets_priced)
                 );
+                if c.read_retried {
+                    out += " · read retried at a fresh block";
+                }
                 if !c.dropped.is_empty() {
                     let dropped: Vec<String> =
                         c.dropped.iter().map(|(r, n)| format!("{r} {n}")).collect();
@@ -206,13 +213,13 @@ fn format_fee(fee: u32) -> String {
 
 /// Whole USD with thousands separators, rounded half-up.
 pub(crate) fn format_usd_whole(value: UsdPrice) -> String {
-    let unit = U256::from(10u8).pow(U256::from(18u8));
+    let unit = one_usd();
     group_thousands(&((value + unit / U256::from(2u8)) / unit).to_string())
 }
 
 /// ≥ 1 USD → `"1,234.57"`; below 1 USD → at least 4 significant decimals (`"0.00001235"`), round-half-up.
 pub fn format_usd_adaptive(value: UsdPrice) -> String {
-    let unit = U256::from(10u8).pow(U256::from(18u8));
+    let unit = one_usd();
     if value >= unit || value.is_zero() {
         return format_price(value);
     }
@@ -331,6 +338,7 @@ pub fn write_json(report: &ScanReport, mut out: impl Write) -> anyhow::Result<()
                     "pools_read": c.pools_read,
                     "assets_priced": c.assets_priced,
                     "dropped": c.dropped,
+                    "read_retried": c.read_retried,
                 },
             })
         }).collect::<Vec<_>>(),
@@ -374,7 +382,7 @@ pub fn unique_paths(dir: &Path, started_at: Timestamp) -> (PathBuf, PathBuf) {
 
 /// USD ×10^18 → `"1.012000000000000000"` (exact, 18 decimals).
 fn usd_exact(value: UsdPrice) -> String {
-    let unit = U256::from(10u8).pow(U256::from(18u8));
+    let unit = one_usd();
     format!("{}.{:0>18}", value / unit, (value % unit).to_string())
 }
 
@@ -455,6 +463,7 @@ pub(crate) mod tests {
         ok.pools_read = 140;
         ok.dropped.insert("call failed".into(), 3);
         ok.assets_priced = 95;
+        ok.read_retried = true;
         let mut bad = ChainCoverage::new("bnb", "BNB Chain");
         bad.status = ChainStatus::Skipped("timeout".into());
         ScanReport {
@@ -540,6 +549,7 @@ pub(crate) mod tests {
             "{cov}"
         );
         assert!(cov.contains("call failed 3"), "{cov}");
+        assert!(cov.contains("read retried at a fresh block"), "{cov}");
         assert!(
             out.lines()
                 .any(|l| l.contains("BNB Chain") && l.contains("skipped") && l.contains("timeout"))
@@ -626,6 +636,8 @@ pub(crate) mod tests {
         assert_eq!(v["chains"][0]["status"], "ok");
         assert_eq!(v["chains"][0]["block"], 412_345_678);
         assert_eq!(v["chains"][0]["coverage"]["candidates"], 812);
+        assert_eq!(v["chains"][0]["coverage"]["read_retried"], true);
+        assert_eq!(v["chains"][1]["coverage"]["read_retried"], false);
         assert_eq!(v["chains"][0]["coverage"]["dropped"]["call failed"], 3);
         assert_eq!(v["chains"][1]["status"], "skipped");
         assert_eq!(v["chains"][1]["reason"], "timeout");
