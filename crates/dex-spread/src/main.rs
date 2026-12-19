@@ -1,5 +1,6 @@
 mod config;
 mod dex;
+mod fees;
 mod format;
 mod notify;
 mod price;
@@ -56,6 +57,7 @@ struct WatchArgs {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    dotenvy::dotenv().ok();
     let args = Args::parse();
     match args.command {
         Some(Command::Scan(scan_args)) => std::process::exit(run_scan(scan_args).await),
@@ -191,7 +193,7 @@ async fn run_scan(args: scan::config::ScanArgs) -> i32 {
             return 2;
         }
     };
-    let report = scan::run(&config, &lists, |_| {}).await;
+    let report = scan::run(&config, &lists, |_, _| {}).await;
     print!(
         "{}",
         scan::report::render_terminal(&report, report.settings.top)
@@ -298,6 +300,9 @@ async fn run_watch(args: WatchArgs) -> i32 {
     };
     // Override only for tests or a self-hosted Bot API server.
     let api = env("TELEGRAM_API_URL").unwrap_or_else(|| TELEGRAM_API.to_string());
+    // Separate from `telegram`'s client: used for gas-price RPC and LI.FI bridge-fee quotes
+    // (004 execution-cost), never for sending messages.
+    let fees_client = client.clone();
     let telegram = notify::Telegram::new(client, &api, &token, &chat_id);
 
     // Messages queue here and go out ≥ 1.1 s apart while the scan keeps running; messages of an
@@ -310,7 +315,12 @@ async fn run_watch(args: WatchArgs) -> i32 {
         cycle.clone(),
         TELEGRAM_MESSAGE_GAP,
     ));
-    let always = |text: String| notify::Outgoing { cycle: None, text };
+    let always = |text: String| notify::Outgoing {
+        cycle: None,
+        text,
+        reply_key: None,
+        reply_to_key: None,
+    };
 
     let _ = tx.send(always(notify::format_startup(&config)));
 
@@ -319,11 +329,53 @@ async fn run_watch(args: WatchArgs) -> i32 {
         n += 1;
         cycle.store(n, Ordering::Relaxed);
         let started = Instant::now();
-        let report = scan::run(&config, &lists, |batch| {
+        let report = scan::run(&config, &lists, |batch, native_by_chain| {
             for d in &batch {
                 let _ = tx.send(notify::Outgoing {
                     cycle: Some(n),
                     text: notify::format_deviation(d),
+                    reply_key: Some(notify::reply_key(d)),
+                    reply_to_key: None,
+                });
+
+                // Execution-cost follow-up (004): gas for both legs, plus a bridge-fee quote for
+                // a cross-chain deviation. A live RPC/HTTP lookup, so it runs in the background
+                // and never delays or blocks the price alert above; a failed lookup just means
+                // the follow-up is skipped (notify::format_cost returns None).
+                let low_rpc = config
+                    .chains
+                    .get(&d.low.chain_key)
+                    .map(|c| c.rpc_url.clone());
+                let high_rpc = config
+                    .chains
+                    .get(&d.high.chain_key)
+                    .map(|c| c.rpc_url.clone());
+                let low_native = native_by_chain.get(&d.low.chain_key).copied();
+                let high_native = native_by_chain.get(&d.high.chain_key).copied();
+                let low_usdc = config.chains.get(&d.low.chain_key).and_then(fees::usdc_of);
+                let high_usdc = config.chains.get(&d.high.chain_key).and_then(fees::usdc_of);
+                let (fees_client, tx, d, kind) =
+                    (fees_client.clone(), tx.clone(), d.clone(), d.kind);
+                tokio::spawn(async move {
+                    let cost = fees::estimate(
+                        &fees_client,
+                        kind,
+                        low_rpc.as_deref(),
+                        low_native,
+                        low_usdc,
+                        high_rpc.as_deref(),
+                        high_native,
+                        high_usdc,
+                    )
+                    .await;
+                    if let Some(text) = notify::format_cost(&d, &cost) {
+                        let _ = tx.send(notify::Outgoing {
+                            cycle: Some(n),
+                            text,
+                            reply_key: None,
+                            reply_to_key: Some(notify::reply_key(&d)),
+                        });
+                    }
                 });
             }
         })

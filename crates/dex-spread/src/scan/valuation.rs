@@ -50,6 +50,12 @@ pub const NATIVE_ONLY: usize = usize::MAX;
 pub const NO_QUOTE_PRICE: &str = "no quote price";
 pub const ZERO_LIQUIDITY: &str = "zero liquidity";
 pub const OVERFLOW: &str = "overflow";
+pub const IMPLAUSIBLE_PRICE: &str = "implausible price";
+
+/// No real token trades anywhere near this many USD per unit; a pool pricing above it has an extreme
+/// tick with near-zero liquidity on one side, not a market price (seen e.g. on unused low-liquidity
+/// fee tiers). Generous on purpose: it must never reject a real price.
+const MAX_PLAUSIBLE_PRICE_USD: u64 = 1_000_000_000;
 
 /// Asset price in quote units ×10^18; `None` for an uninitialized pool.
 pub fn pool_price_in_quote(p: &PoolState) -> Option<U256> {
@@ -94,6 +100,9 @@ pub fn value_pool(
     let in_quote = pool_price_in_quote(p).ok_or(ZERO_LIQUIDITY)?;
     let pow10 = |n: u8| U512::from(10u8).pow(U512::from(n));
     let price = U512::from(in_quote) * U512::from(quote_usd) / pow10(USD_DECIMALS);
+    if price > U512::from(MAX_PLAUSIBLE_PRICE_USD) * pow10(USD_DECIMALS) {
+        return Err(IMPLAUSIBLE_PRICE);
+    }
     let tvl = U512::from(p.bal_asset) * price / pow10(p.asset_token.decimals)
         + U512::from(p.bal_quote) * U512::from(quote_usd) / pow10(p.quote.decimals);
     let price = UsdPrice::uint_try_from(price).map_err(|_| OVERFLOW)?;
@@ -281,6 +290,16 @@ mod tests {
         assert_eq!(value_pool(&uninit, Some(usd(3000))), Err(ZERO_LIQUIDITY));
         let empty = pool(&wbtc, &weth, 33, U256::ZERO, U256::ZERO);
         assert_eq!(value_pool(&empty, Some(usd(3000))), Err(ZERO_LIQUIDITY));
+    }
+
+    /// An extreme tick (e.g. a near-empty, unused fee tier) can price the asset at an absurd number
+    /// of USD per unit; `value_pool` must drop it instead of reporting a garbage price and TVL.
+    #[test]
+    fn value_pool_rejects_implausible_price() {
+        let link = token("LINK", 0x10, 18);
+        let usdt = token("USDT", 0x40, 6);
+        let p = pool(&link, &usdt, 10_000_000_000, e(18), e(6));
+        assert_eq!(value_pool(&p, Some(usd(1))), Err(IMPLAUSIBLE_PRICE));
     }
 
     fn vp(fee: u32, pool: u8, tvl: u64) -> VenuePrice {

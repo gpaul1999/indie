@@ -24,7 +24,7 @@ pub struct ScanConfig {
 pub struct ScanSettings {
     /// Minimum pool TVL on both sides, whole USD.
     pub min_tvl_usd: u64,
-    /// Minimum spread in basis points (50 = 0.5 %).
+    /// Minimum spread in basis points (100 = 1 %).
     pub min_spread_bps: u32,
     /// Spreads above this many basis points are flagged "suspect".
     pub suspect_spread_bps: u32,
@@ -42,7 +42,7 @@ impl Default for ScanSettings {
     fn default() -> Self {
         Self {
             min_tvl_usd: 50_000,
-            min_spread_bps: 50,
+            min_spread_bps: 100,
             suspect_spread_bps: 5_000,
             top: 30,
             out_dir: PathBuf::from("scans"),
@@ -97,7 +97,7 @@ pub struct ScanArgs {
     /// Minimum pool TVL in whole USD on both sides [default: 50000]
     #[arg(long, value_name = "USD")]
     pub min_tvl_usd: Option<u64>,
-    /// Minimum spread in basis points, 50 = 0.5 % [default: 50]
+    /// Minimum spread in basis points, 100 = 1 % [default: 100]
     #[arg(long, value_name = "BPS")]
     pub min_spread_bps: Option<u32>,
     /// Rows shown in the terminal; files always contain all rows [default: 30]
@@ -284,7 +284,7 @@ mod tests {
             .filter(|v| v.kind == DexKind::PancakeV3)
             .count();
         assert_eq!(pancake, 4);
-        assert_eq!(c.settings.min_spread_bps, 50);
+        assert_eq!(c.settings.min_spread_bps, 100);
         assert_eq!(c.settings.top, 30);
     }
 

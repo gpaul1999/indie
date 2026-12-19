@@ -14,6 +14,7 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use jiff::Timestamp;
 
 use crate::config::Venue;
+use crate::price::UsdPrice;
 use config::{ScanChain, ScanConfig};
 use deviation::Deviation;
 use report::{ChainCoverage, ChainStatus, ScanReport};
@@ -23,11 +24,13 @@ use valuation::{PoolState, VenuePrice};
 /// Scan every configured chain concurrently and collect the report (data-model.md ScanReport).
 /// Progress goes to stderr; a failing chain is marked skipped and the others continue.
 /// Each time a chain finishes, `on_new` receives the deviations that became known with it
-/// (pairs involving that chain and chains already done), highest spread first (003 FR-302).
+/// (pairs involving that chain and chains already done), highest spread first (003 FR-302), plus
+/// each chain's wrapped-native USD price seen so far (keyed by chain key; for 004 execution-cost
+/// gas estimates — not every chain has one, e.g. if its native/stable pool wasn't found).
 pub async fn run(
     config: &ScanConfig,
     lists: &[TokenList],
-    mut on_new: impl FnMut(Vec<Deviation>),
+    mut on_new: impl FnMut(Vec<Deviation>, &BTreeMap<String, UsdPrice>),
 ) -> ScanReport {
     let started_at = Timestamp::now();
     let (assets, skipped) = tokens::group_assets(lists, &config.chains);
@@ -45,10 +48,14 @@ pub async fn run(
 
     let mut chains = Vec::new();
     let mut venue_prices = Vec::new();
-    while let Some((coverage, prices)) = pending.next().await {
+    let mut native_by_chain: BTreeMap<String, UsdPrice> = BTreeMap::new();
+    while let Some((coverage, prices, native_usd)) = pending.next().await {
+        if let Some(native) = native_usd {
+            native_by_chain.insert(coverage.key.clone(), native);
+        }
         let new = deviation::new_deviations(&venue_prices, &prices, &config.settings);
         if !new.is_empty() {
-            on_new(new);
+            on_new(new, &native_by_chain);
         }
         chains.push(coverage);
         venue_prices.extend(prices);
@@ -79,7 +86,7 @@ async fn scan_chain(
     chain: &ScanChain,
     config: &ScanConfig,
     assets: &[Asset],
-) -> (ChainCoverage, Vec<VenuePrice>) {
+) -> (ChainCoverage, Vec<VenuePrice>, Option<UsdPrice>) {
     let mut coverage = ChainCoverage::new(key, &chain.name);
     let progress = |msg: String| eprintln!("{key}: {msg}");
     let venues: Vec<(usize, &Venue)> = config
@@ -92,7 +99,7 @@ async fn scan_chain(
         Ok(url) => url,
         Err(e) => {
             coverage.status = ChainStatus::Skipped(format!("invalid rpc_url: {e}"));
-            return (coverage, Vec::new());
+            return (coverage, Vec::new(), None);
         }
     };
     let provider = ProviderBuilder::new().connect_http(url).erased();
@@ -112,7 +119,7 @@ async fn scan_chain(
                 crate::format::first_line(&redact_url(&e.to_string(), &chain.rpc_url), 120);
             progress(format!("skipped: {reason}"));
             coverage.status = ChainStatus::Skipped(reason);
-            return (coverage, Vec::new());
+            return (coverage, Vec::new(), None);
         }
     };
     coverage.block = Some(fetched.block);
@@ -122,7 +129,7 @@ async fn scan_chain(
     coverage.pools_read = fetched.pools.len();
     coverage.dropped = fetched.dropped;
     coverage.read_retried = fetched.read_retried;
-    let prices = price_chain(
+    let (prices, native_usd) = price_chain(
         key,
         chain,
         &config.venues,
@@ -136,11 +143,12 @@ async fn scan_chain(
         .map(|p| p.asset)
         .collect::<BTreeSet<_>>()
         .len();
-    (coverage, prices)
+    (coverage, prices, native_usd)
 }
 
 /// Value every pool of one chain (wrapped-native USD first) and keep one pool per (asset, venue).
-/// Dropped pools are counted by reason into `dropped`.
+/// Dropped pools are counted by reason into `dropped`; the chain's wrapped-native USD price (if
+/// found) is returned alongside for 004 execution-cost gas estimates.
 fn price_chain(
     key: &str,
     chain: &ScanChain,
@@ -149,7 +157,7 @@ fn price_chain(
     pools: &[PoolState],
     block: u64,
     dropped: &mut BTreeMap<String, usize>,
-) -> Vec<VenuePrice> {
+) -> (Vec<VenuePrice>, Option<UsdPrice>) {
     let native = valuation::native_usd(pools, chain);
     let mut by_venue: BTreeMap<(usize, usize), Vec<VenuePrice>> = BTreeMap::new();
     for p in pools.iter().filter(|p| p.asset != valuation::NATIVE_ONLY) {
@@ -177,10 +185,11 @@ fn price_chain(
             Err(reason) => *dropped.entry(reason.to_string()).or_default() += 1,
         }
     }
-    by_venue
+    let prices = by_venue
         .values()
         .filter_map(|candidates| valuation::choose_venue_pool(candidates).cloned())
-        .collect()
+        .collect();
+    (prices, native)
 }
 
 /// Replace the RPC URL (as configured or as normalized by the HTTP client) so API keys embedded in
@@ -232,7 +241,9 @@ mod tests {
             chain_id: 1,
             rpc_url: String::new(),
             wrapped_native: token("WETH", 0x50, 18),
-            stables: vec![token("USDC", 0x60, 6)],
+            // 24 decimals (not realistic for USDC) keeps the "raw price 1" trick below value_pool's
+            // sanity cap on implausible prices; the test only cares about relative values.
+            stables: vec![token("USDC", 0x60, 24)],
         };
         let venues = [Venue {
             name: "Uniswap v3".into(),
@@ -263,11 +274,11 @@ mod tests {
             bal_quote: bal_q,
         };
         let pools = [
-            state(valuation::NATIVE_ONLY, &weth, &usdc, 1, e(18), e(6)),
+            state(valuation::NATIVE_ONLY, &weth, &usdc, 1, e(18), e(24)),
             state(0, &uni, &weth, 2, e(18), e(18)),
         ];
         let mut dropped = BTreeMap::new();
-        let prices = price_chain(
+        let (prices, _native) = price_chain(
             "ethereum",
             &chain,
             &venues,
@@ -279,8 +290,8 @@ mod tests {
         assert!(dropped.is_empty(), "{dropped:?}");
         assert_eq!(prices.len(), 1, "only UNI gets a venue price");
         assert_eq!(prices[0].asset, 0);
-        // UNI = 1 WETH, WETH priced from the native-only pool (10^12 USD with raw price 1).
-        assert_eq!(prices[0].price_usd, U256::from(10u8).pow(U256::from(30u8)));
+        // UNI = 1 WETH, WETH priced from the native-only pool (raw price 1, so a tiny but nonzero USD).
+        assert_eq!(prices[0].price_usd, U256::from(10u8).pow(U256::from(12u8)));
     }
 
     #[test]
@@ -290,7 +301,9 @@ mod tests {
             chain_id: 1,
             rpc_url: String::new(),
             wrapped_native: token("WETH", 0x50, 18),
-            stables: vec![token("USDC", 0x60, 6)],
+            // 24 decimals (not realistic for USDC) keeps the "raw price 1" trick below value_pool's
+            // sanity cap on implausible prices; the test only cares about relative values.
+            stables: vec![token("USDC", 0x60, 24)],
         };
         let venue = |name: &str| Venue {
             name: name.into(),
@@ -329,8 +342,9 @@ mod tests {
             bal_quote: bal_q,
         };
         let pools = [
-            // WETH (0x50) is token0: raw 1 with 18/6 decimals → 10^12 USD per WETH (any value works here)
-            pool(0, 0, &weth, &usdc, 500, 1, e(18), e(6)),
+            // WETH (0x50) is token0: raw 1 with 18/24 decimals → a tiny but nonzero USD per WETH
+            // (any value works here, as long as it clears value_pool's sanity cap)
+            pool(0, 0, &weth, &usdc, 500, 1, e(18), e(24)),
             // UNI/WETH: equal decimals, raw 1 → 1 WETH per UNI
             pool(0, 1, &uni, &weth, 3000, 2, e(18), e(18)),
             pool(
@@ -347,11 +361,11 @@ mod tests {
             // uninitialized pool → dropped
             PoolState {
                 sqrt_price_x96: U256::ZERO,
-                ..pool(1, 1, &uni, &usdc, 100, 5, e(18), e(6))
+                ..pool(1, 1, &uni, &usdc, 100, 5, e(18), e(24))
             },
         ];
         let mut dropped = BTreeMap::new();
-        let prices = price_chain(
+        let (prices, _native) = price_chain(
             "ethereum",
             &chain,
             &venues,

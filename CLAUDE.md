@@ -94,7 +94,11 @@ and each new session starts with full context in under a minute.
     `valuation` (USD price/TVL, pool choice), `deviation` (venue pairs, filters, sort), `report` (table, CSV, JSON).
   - `config/default.toml` (001), `config/scan.toml` (002), `data/tokenlists/` (vendored snapshots + SOURCES.md).
   - `src/notify.rs` — feature 003: Telegram message format + client (429 retry, token never in errors).
+  - `src/fees.rs` — execution-cost follow-up per deviation: gas for both legs (own RPC) plus, cross-chain
+    only, a bridge-fee quote (LI.FI `li.quest`, no API key, $1,000 USDC reference). Best-effort/async.
 - `deploy/dex-spread-watch.service` — systemd unit for `dex-spread watch`.
+- `.env.example` — template for `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`/`RPC_URL_<CHAIN>`; copy to `.env`
+  (gitignored) — `watch`/`scan` load it via `dotenvy` before reading env vars.
 - `specs/NNN-*/` — spec-kit artifacts per feature; `docs/research/` — research notes.
 - `README.md` — usage.
 

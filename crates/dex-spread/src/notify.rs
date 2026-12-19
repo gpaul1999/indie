@@ -1,19 +1,30 @@
 //! Telegram notifications for `watch` (specs/003-telegram-watch FR-303, FR-305, FR-306).
 //! Outbound HTTPS only; the bot token is never written to logs or errors.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use alloy::primitives::U256;
 use anyhow::{Result, anyhow, bail};
 use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::fees::{BRIDGE_REFERENCE_USD, ExecutionCost};
 use crate::format::{format_spread, group_thousands};
 use crate::scan::config::ScanConfig;
 use crate::scan::deviation::{Deviation, DeviationKind};
 use crate::scan::report::{format_usd_adaptive, format_usd_whole, venue_label};
 use crate::spread::bps_to_bp100;
+
+/// Identifies a deviation's alert message across the send queue, so its execution-cost follow-up
+/// can reply to it on Telegram — `run_sender` remembers each sent message's id under this key.
+/// The ordered pool-address pair is stable across cycles: the same deviation keeps resending
+/// under the same key while it persists, so a late follow-up still replies to the latest alert.
+pub fn reply_key(d: &Deviation) -> String {
+    format!("{}-{}", d.low.pool, d.high.pool)
+}
 
 /// One plain-text message per deviation.
 pub fn format_deviation(d: &Deviation) -> String {
@@ -31,7 +42,7 @@ pub fn format_deviation(d: &Deviation) -> String {
     }
     for (label, v) in [("Rẻ", &d.low), ("Đắt", &d.high)] {
         m += &format!(
-            "{label}: {}\n  {} @ {} USD · TVL {} USD\n  pool {} · block {}\n",
+            "{label}: {} (phí pool)\n  {} @ {} USD · TVL {} USD\n  pool {} · block {}\n",
             venue_label(v),
             v.pair,
             format_usd_adaptive(v.price_usd),
@@ -41,6 +52,62 @@ pub fn format_deviation(d: &Deviation) -> String {
         );
     }
     m
+}
+
+/// Follow-up to `format_deviation`: best-effort cost to actually execute it — gas for both legs,
+/// plus (cross-chain only) a bridge-fee quote. `None` when nothing could be estimated at all
+/// (e.g. every RPC/HTTP lookup failed); the caller then sends no follow-up.
+pub fn format_cost(d: &Deviation, cost: &ExecutionCost) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut total = U256::ZERO;
+
+    match d.kind {
+        DeviationKind::SameChain => {
+            if let Some(gas) = cost.low_gas_usd {
+                let swaps = gas * U256::from(2u8);
+                parts.push(format!(
+                    "gas 2 lệnh swap trên {}: ~{} USD",
+                    d.low.chain_name,
+                    format_usd_adaptive(swaps)
+                ));
+                total += swaps;
+            }
+        }
+        DeviationKind::CrossChain => {
+            if let (Some(low), Some(high)) = (cost.low_gas_usd, cost.high_gas_usd) {
+                let swaps = low + high;
+                parts.push(format!(
+                    "gas 2 lệnh swap ({} + {}): ~{} USD",
+                    d.low.chain_name,
+                    d.high.chain_name,
+                    format_usd_adaptive(swaps)
+                ));
+                total += swaps;
+            }
+            if let Some(bridge) = cost.bridge_usd {
+                parts.push(format!(
+                    "phí cầu (quy đổi {} USD): ~{} USD",
+                    group_thousands(&BRIDGE_REFERENCE_USD.to_string()),
+                    format_usd_adaptive(bridge)
+                ));
+                total += bridge;
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        return None;
+    }
+    let summary = if parts.len() > 1 {
+        format!(" = ~{} USD", format_usd_adaptive(total))
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{} phí thực hiện ước tính: {}{summary}",
+        d.low.asset_label,
+        parts.join(" + "),
+    ))
 }
 
 /// Start message: chains, venues, interval and every alert threshold (FR-307).
@@ -81,14 +148,21 @@ impl Telegram {
         }
     }
 
-    /// Send `text`; on HTTP 429 wait `retry_after` and try again, at most 3 attempts.
-    pub async fn send(&self, text: &str) -> Result<()> {
-        let body = serde_json::json!({
+    /// Send `text`, optionally as a reply to `reply_to_message_id`; on HTTP 429 wait `retry_after`
+    /// and try again, at most 3 attempts. Returns the sent message's id (so a later message can
+    /// reply to it). `allow_sending_without_reply` sends it as a normal message instead of failing
+    /// outright if the replied-to message is gone (deleted, or too old for Telegram to find).
+    pub async fn send(&self, text: &str, reply_to_message_id: Option<i64>) -> Result<i64> {
+        let mut json = serde_json::json!({
             "chat_id": self.chat_id,
             "text": text,
             "disable_web_page_preview": true,
-        })
-        .to_string();
+        });
+        if let Some(id) = reply_to_message_id {
+            json["reply_to_message_id"] = id.into();
+            json["allow_sending_without_reply"] = true.into();
+        }
+        let body = json.to_string();
         for attempt in 1..=3 {
             // `without_url()`: reqwest errors otherwise include the URL, which holds the token.
             let response = self
@@ -107,7 +181,9 @@ impl Telegram {
                 .and_then(|t| serde_json::from_str(&t).ok())
                 .unwrap_or_default();
             if status.is_success() {
-                return Ok(());
+                return reply["result"]["message_id"]
+                    .as_i64()
+                    .ok_or_else(|| anyhow!("telegram: no message_id in response"));
             }
             if status == StatusCode::TOO_MANY_REQUESTS && attempt < 3 {
                 let wait = reply["parameters"]["retry_after"]
@@ -125,10 +201,15 @@ impl Telegram {
     }
 }
 
-/// A queued message. Deviation messages carry their scan cycle; `None` (start, warnings) is never dropped.
+/// A queued message. Deviation messages carry their scan cycle; `None` (start, warnings) is never
+/// dropped. `reply_key`/`reply_to_key` link a deviation's execution-cost follow-up back to its own
+/// alert as a Telegram reply (see `reply_key`): `run_sender` remembers each sent message's id under
+/// `reply_key`, and looks it up for a later message's `reply_to_key`.
 pub struct Outgoing {
     pub cycle: Option<u64>,
     pub text: String,
+    pub reply_key: Option<String>,
+    pub reply_to_key: Option<String>,
 }
 
 /// Send queued messages `gap` apart until the channel closes. A deviation message from a cycle older than
@@ -141,6 +222,8 @@ pub async fn run_sender(
     gap: Duration,
 ) {
     let mut dropped = 0u64;
+    // Growth is bounded by the number of distinct deviating pool pairs ever seen, not by time.
+    let mut message_ids: HashMap<String, i64> = HashMap::new();
     while let Some(msg) = rx.recv().await {
         if msg
             .cycle
@@ -154,19 +237,35 @@ pub async fn run_sender(
                 "⚠ dex-spread: bỏ qua {dropped} tin của vòng quét trước vì gửi không kịp (Telegram ~1 tin/giây). \
                  Vòng mới gửi lại các cặp còn lệch; tăng min_spread_bps hoặc min_tvl_usd để bớt tin."
             );
-            send_logged(&telegram, &notice, gap).await;
+            send_logged(&telegram, &notice, None, gap).await;
             dropped = 0;
         }
-        send_logged(&telegram, &msg.text, gap).await;
+        let reply_to = msg
+            .reply_to_key
+            .as_deref()
+            .and_then(|k| message_ids.get(k).copied());
+        if let Some(id) = send_logged(&telegram, &msg.text, reply_to, gap).await
+            && let Some(key) = msg.reply_key
+        {
+            message_ids.insert(key, id);
+        }
     }
 }
 
 /// Telegram errors are logged, never fatal (FR-306); then wait `gap` (per-chat rate limit).
-async fn send_logged(telegram: &Telegram, text: &str, gap: Duration) {
-    if let Err(e) = telegram.send(text).await {
+/// Returns the sent message's id, or `None` if the send failed.
+async fn send_logged(
+    telegram: &Telegram,
+    text: &str,
+    reply_to: Option<i64>,
+    gap: Duration,
+) -> Option<i64> {
+    let sent = telegram.send(text, reply_to).await;
+    if let Err(e) = &sent {
         eprintln!("{e:#}");
     }
     tokio::time::sleep(gap).await;
+    sent.ok()
 }
 
 #[cfg(test)]
@@ -232,10 +331,10 @@ mod tests {
         let first = m.lines().next().unwrap();
         assert_eq!(first, "UNI lệch 3.03% · khác chain");
         for part in [
-            "Rẻ: Base · Uniswap v3 · 0.3%",
+            "Rẻ: Base · Uniswap v3 · 0.3% (phí pool)",
             "UNI/WETH @ 5.94 USD · TVL 238,800 USD",
             &format!("pool {} · block 10", Address::with_last_byte(1)),
-            "Đắt: Ethereum · PancakeSwap v3 · 0.25%",
+            "Đắt: Ethereum · PancakeSwap v3 · 0.25% (phí pool)",
             "UNI/USDC @ 6.12 USD · TVL 612,000 USD",
             &format!("pool {} · block 20", Address::with_last_byte(2)),
         ] {
@@ -248,6 +347,63 @@ mod tests {
         assert!(
             m.starts_with("UNI lệch 3.03% · cùng chain\n⚠ suspect"),
             "{m}"
+        );
+    }
+
+    fn usd(whole: u64) -> U256 {
+        U256::from(whole) * e(18)
+    }
+
+    #[test]
+    fn format_cost_is_none_when_nothing_was_estimated() {
+        assert_eq!(
+            format_cost(&deviation(false), &ExecutionCost::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn format_cost_same_chain_doubles_the_gas_estimate() {
+        let mut d = deviation(false);
+        d.kind = DeviationKind::SameChain;
+        let cost = ExecutionCost {
+            low_gas_usd: Some(usd(5)),
+            high_gas_usd: None,
+            bridge_usd: None,
+        };
+        let m = format_cost(&d, &cost).unwrap();
+        assert_eq!(
+            m,
+            "UNI phí thực hiện ước tính: gas 2 lệnh swap trên Base: ~10.00 USD"
+        );
+    }
+
+    #[test]
+    fn format_cost_cross_chain_combines_gas_and_bridge() {
+        let cost = ExecutionCost {
+            low_gas_usd: Some(usd(2)),
+            high_gas_usd: Some(usd(3)),
+            bridge_usd: Some(usd(1)),
+        };
+        let m = format_cost(&deviation(false), &cost).unwrap();
+        assert_eq!(
+            m,
+            "UNI phí thực hiện ước tính: gas 2 lệnh swap (Base + Ethereum): ~5.00 USD \
+             + phí cầu (quy đổi 1,000 USD): ~1.00 USD = ~6.00 USD"
+        );
+    }
+
+    #[test]
+    fn format_cost_cross_chain_partial_has_no_total() {
+        let cost = ExecutionCost {
+            low_gas_usd: None,
+            high_gas_usd: None,
+            bridge_usd: Some(usd(1)),
+        };
+        let m = format_cost(&deviation(false), &cost).unwrap();
+        assert_eq!(
+            m,
+            "UNI phí thực hiện ước tính: phí cầu (quy đổi 1,000 USD): ~1.00 USD"
         );
     }
 
@@ -299,29 +455,46 @@ mod tests {
 
     #[tokio::test]
     async fn sends_json_to_bot_endpoint() {
-        let (base, server) = mock(vec![(200, r#"{"ok":true}"#)]).await;
-        Telegram::new(client(), &base, "123:SECRET", "42")
-            .send("hello")
+        let (base, server) = mock(vec![(200, r#"{"ok":true,"result":{"message_id":1}}"#)]).await;
+        let id = Telegram::new(client(), &base, "123:SECRET", "42")
+            .send("hello", None)
             .await
             .unwrap();
+        assert_eq!(id, 1);
         let req = &server.await.unwrap()[0];
         assert!(req.starts_with("POST /bot123:SECRET/sendMessage "), "{req}");
         let body: serde_json::Value =
             serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body["chat_id"], "42");
         assert_eq!(body["text"], "hello");
+        assert!(body.get("reply_to_message_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn send_includes_reply_to_message_id_when_set() {
+        let (base, server) = mock(vec![(200, r#"{"ok":true,"result":{"message_id":2}}"#)]).await;
+        let id = Telegram::new(client(), &base, "t", "1")
+            .send("x", Some(7))
+            .await
+            .unwrap();
+        assert_eq!(id, 2);
+        let req = &server.await.unwrap()[0];
+        let body: serde_json::Value =
+            serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["reply_to_message_id"], 7);
+        assert_eq!(body["allow_sending_without_reply"], true);
     }
 
     #[tokio::test]
     async fn retries_after_429() {
         let (base, server) = mock(vec![
             (429, r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 1","parameters":{"retry_after":1}}"#),
-            (200, r#"{"ok":true}"#),
+            (200, r#"{"ok":true,"result":{"message_id":1}}"#),
         ])
         .await;
         let started = std::time::Instant::now();
         Telegram::new(client(), &base, "t", "1")
-            .send("x")
+            .send("x", None)
             .await
             .unwrap();
         assert!(started.elapsed() >= Duration::from_secs(1));
@@ -336,7 +509,7 @@ mod tests {
         )])
         .await;
         let err = Telegram::new(client(), &base, "123:SECRET", "1")
-            .send("x")
+            .send("x", None)
             .await
             .unwrap_err();
         let text = format!("{err:#}");
@@ -344,7 +517,7 @@ mod tests {
         assert!(!text.contains("SECRET"), "{text}");
         // Connection failure: reqwest errors carry the URL unless stripped.
         let err = Telegram::new(client(), "http://127.0.0.1:9", "123:SECRET", "1")
-            .send("x")
+            .send("x", None)
             .await
             .unwrap_err();
         assert!(!format!("{err:#}").contains("SECRET"), "{err:#}");
@@ -352,12 +525,14 @@ mod tests {
 
     #[tokio::test]
     async fn sender_drops_stale_cycles_and_reports_it() {
-        let ok = r#"{"ok":true}"#;
+        let ok = r#"{"ok":true,"result":{"message_id":1}}"#;
         let (base, server) = mock(vec![(200, ok), (200, ok), (200, ok)]).await;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let msg = |cycle, text: &str| Outgoing {
             cycle,
             text: text.into(),
+            reply_key: None,
+            reply_to_key: None,
         };
         tx.send(msg(Some(0), "old 1")).unwrap();
         tx.send(msg(Some(0), "old 2")).unwrap();
@@ -388,6 +563,44 @@ mod tests {
         assert_eq!(texts[1..], ["start", "new"]);
     }
 
+    #[tokio::test]
+    async fn sender_replies_a_follow_up_to_its_alerts_message_id() {
+        let (base, server) = mock(vec![
+            (200, r#"{"ok":true,"result":{"message_id":55}}"#),
+            (200, r#"{"ok":true,"result":{"message_id":56}}"#),
+        ])
+        .await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Outgoing {
+            cycle: Some(1),
+            text: "alert".into(),
+            reply_key: Some("UNI".into()),
+            reply_to_key: None,
+        })
+        .unwrap();
+        tx.send(Outgoing {
+            cycle: Some(1),
+            text: "follow-up".into(),
+            reply_key: None,
+            reply_to_key: Some("UNI".into()),
+        })
+        .unwrap();
+        drop(tx);
+        run_sender(
+            Telegram::new(client(), &base, "t", "1"),
+            rx,
+            Arc::new(AtomicU64::new(1)),
+            Duration::ZERO,
+        )
+        .await;
+        let reqs = server.await.unwrap();
+        let body = |i: usize| -> serde_json::Value {
+            serde_json::from_str(reqs[i].split("\r\n\r\n").nth(1).unwrap()).unwrap()
+        };
+        assert!(body(0).get("reply_to_message_id").is_none());
+        assert_eq!(body(1)["reply_to_message_id"], 55);
+    }
+
     #[test]
     fn startup_message_lists_interval_and_thresholds() {
         let mut c = ScanConfig::default_config();
@@ -396,7 +609,7 @@ mod tests {
             "7 chain (arbitrum, avalanche, base, bnb, ethereum, optimism, polygon)",
             "11 venue",
             "mỗi 10 phút",
-            "lệch ≥ 0.50%",
+            "lệch ≥ 1.00%",
             "TVL ≥ 50,000 USD hai bên",
             "suspect > 50.00%",
         ] {

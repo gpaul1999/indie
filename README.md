@@ -73,6 +73,12 @@ of its chains have been read, without waiting for the whole scan. Every cycle se
 thresholds again; there is no deduplication. The thresholds are the scan's `min_spread_bps` and
 `min_tvl_usd`, and suspect rows are included.
 
+A short follow-up message gives a best-effort cost to actually execute the deviation: for a
+same-chain pair, gas for 2 swaps (buy + sell) at the chain's current gas price; for a cross-chain
+pair, gas for one swap on each chain plus a bridge-fee quote (LI.FI, for a reference transfer of
+$1,000 USDC — real bridge fees can depend on amount). Either lookup failing just skips that part,
+or the whole follow-up, without affecting the deviation alert itself.
+
 1. In Telegram, open **@BotFather** → `/newbot` → copy the token.
 2. Send any message to your new bot, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` in a browser
    and copy `message.chat.id`.
@@ -82,8 +88,14 @@ thresholds again; there is no deduplication. The thresholds are the scan's `min_
 cp crates/dex-spread/config/scan.toml my-scan.toml   # edit thresholds / interval / chains here
 ```
 ```bash
-TELEGRAM_BOT_TOKEN=123456:ABC... TELEGRAM_CHAT_ID=123456789 cargo run --release -p dex-spread -- watch --config my-scan.toml
+cp .env.example .env   # fill in TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID; .env is gitignored
 ```
+```bash
+cargo run --release -p dex-spread -- watch --config my-scan.toml
+```
+
+`.env`, if present in the working directory, is loaded before the config; a variable already set in the
+environment wins over `.env`.
 
 - **Config changes without restart**: the `--config` file is re-read before every cycle. An invalid edit is
   logged and the last valid config is kept. Without `--config`, the built-in config is used, and changing it
