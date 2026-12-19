@@ -25,13 +25,10 @@ use format::{AssetGroup, Row, render};
 use spread::Observation;
 
 /// Read-only monitor of one asset's price spread across DEXes on several EVM chains.
+/// Without a subcommand: fetch once, print the table and exit.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Fetch once, print the table and exit.
-    #[arg(long)]
-    once: bool,
-
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -64,9 +61,6 @@ async fn main() -> Result<()> {
         Some(Command::Scan(scan_args)) => std::process::exit(run_scan(scan_args).await),
         Some(Command::Watch(scan_args)) => std::process::exit(run_watch(scan_args).await),
         None => {}
-    }
-    if !args.once {
-        eprintln!("watch mode is not implemented yet (User Story 2); running once");
     }
 
     let mut config = Config::default_config();

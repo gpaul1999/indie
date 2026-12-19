@@ -24,4 +24,4 @@ valuation math, deviation pairing/filtering/sorting, CSV/JSON writing, and confi
 | V6 | US2 | run two scans back to back | two distinct file pairs, nothing overwritten |
 | V7 | US3 | `… scan --chains arbitrum,base --min-tvl-usd 1000000` | only Arbitrum/Base venues; no row below 1M TVL on either side |
 | V8 | US3 | copy `config/scan.toml`, add a chain with a `uniswap_v3` venue, `--config` it | new chain appears, no rebuild (SC-006) |
-| V9 | FR-016 | `cargo run -p dex-spread -- --once` | 001 monitor unchanged |
+| V9 | FR-016 | `cargo run -p dex-spread` | 001 monitor unchanged (one table, exit 0; `--once` removed 2026-12-19) |

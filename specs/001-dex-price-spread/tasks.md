@@ -76,7 +76,10 @@ RPC code is not unit-tested; it is validated by quickstart.md scenarios.
 
 ---
 
-## Phase 4: User Story 2 - Watch the spread update live (Priority: P2)
+## Phase 4: User Story 2 - Watch the spread update live (Priority: P2) — DROPPED 2026-12-19
+
+Not implemented: superseded by `dex-spread watch` (specs/003-telegram-watch). The unused `--once` flag and
+`settings.interval_secs` were removed; T020–T024 will not be done.
 
 **Goal**: Without `--once`, the table redraws every interval with a fresh timestamp; failing venues show last price as stale; Ctrl+C exits 0.
 

@@ -10,7 +10,7 @@ on the user's machine**. Tick each item and add a row to the log when done.
 - [ ] T021 — V2 two rows checked against a block explorer / DEX UI at the recorded block, within 0.1 % (SC-002)
 - [ ] T021 — V3 `RPC_URL_POLYGON=http://127.0.0.1:9 … scan` → Polygon skipped with reason, others reported, exit 0
 - [ ] T021 — V4 coverage accounts for ≥ 95 % of venue × asset combinations (SC-004)
-- [ ] T021 — V9 `dex-spread --once` unchanged (FR-016)
+- [ ] T021 — V9 `dex-spread` (no subcommand; `--once` removed 2026-12-19) unchanged (FR-016)
 - [ ] T025 — V5 CSV opens in a spreadsheet; 3 spreads recomputed from the price columns match to 0.01 pp (SC-003, SC-005)
 - [ ] T025 — V6 two scans back to back → two distinct file pairs, nothing overwritten
 - [ ] T029 — V7 `--chains arbitrum,base --min-tvl-usd 1000000` → only those chains, no row below 1M TVL

@@ -3,7 +3,7 @@
 One binary, `dex-spread`, in `crates/dex-spread/`. It only reads on-chain state through public
 JSON-RPC `eth_call`s. It never holds keys, signs anything or sends transactions.
 
-- `dex-spread --once`: price of a few configured assets on several DEXes and chains, with min/max/spread
+- `dex-spread` (no subcommand): price of a few configured assets on several DEXes and chains, with min/max/spread
   (feature 001, `specs/001-dex-price-spread/`).
 - `dex-spread scan`: multichain spread scanner (feature 002, `specs/002-multichain-spread-scanner/`).
 

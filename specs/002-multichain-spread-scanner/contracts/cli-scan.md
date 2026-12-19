@@ -14,7 +14,7 @@ dex-spread scan [--config <PATH>] [--token-list <PATH>]... [--chains <k1,k2,…>
 | `--top` | 30 | rows shown in the terminal (files always contain all reported rows) |
 | `--out` | `scans` | output folder, created if missing |
 
-`RPC_URL_<CHAIN KEY>` overrides an endpoint. `dex-spread --once` (feature 001) is unchanged.
+`RPC_URL_<CHAIN KEY>` overrides an endpoint. `dex-spread` without a subcommand (feature 001) is unchanged.
 
 ## Terminal output
 1. Progress lines on **stderr** per chain (`polygon: 812 candidates → 143 pools → read at block 65,432,100`).

@@ -34,7 +34,10 @@ default venue for ETH and BTC with a price, min, max, spread %, and the cheapest
 
 ---
 
-### User Story 2 - Watch the spread update live (Priority: P2)
+### User Story 2 - Watch the spread update live (Priority: P2) — DROPPED 2026-12-19
+
+> Superseded by `dex-spread watch` (specs/003-telegram-watch), which repeats the scan and pushes deviations
+> to Telegram. FR-006's watch mode and SC-005 no longer apply; the tool runs once.
 
 As a trader, I leave the tool running and the table refreshes automatically every few seconds, so I can
 watch spreads open and close without re-running anything.

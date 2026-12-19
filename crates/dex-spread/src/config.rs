@@ -21,12 +21,6 @@ pub struct Config {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    #[serde(default = "default_interval_secs")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by watch mode (User Story 2)")
-    )]
-    pub interval_secs: u64,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
 }
@@ -34,14 +28,9 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            interval_secs: default_interval_secs(),
             timeout_secs: default_timeout_secs(),
         }
     }
-}
-
-fn default_interval_secs() -> u64 {
-    5
 }
 
 fn default_timeout_secs() -> u64 {
@@ -118,14 +107,12 @@ mod tests {
         assert_eq!(c.assets.len(), 2);
         assert_eq!(c.chains["bnb"].quote.decimals, 18);
         assert_eq!(c.venues[3].kind, DexKind::PancakeV3);
-        assert_eq!(c.settings.interval_secs, 5);
         assert_eq!(c.settings.timeout_secs, 3);
     }
 
     #[test]
     fn settings_default_when_omitted() {
         let c = Config::from_toml("chains = {}\nvenues = []\nassets = {}").unwrap();
-        assert_eq!(c.settings.interval_secs, 5);
         assert_eq!(c.settings.timeout_secs, 3);
     }
 

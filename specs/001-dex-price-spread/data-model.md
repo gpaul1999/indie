@@ -7,7 +7,6 @@ All prices are `UsdPrice` = `U256` USD amount scaled by 10^18 (no floats in core
 ### Settings
 | Field | Type | Rule |
 |---|---|---|
-| `interval_secs` | u64 | ≥ 1, default 5 (FR-006) |
 | `timeout_secs` | u64 | ≥ 1, default 3 (FR-007) |
 
 ### Chain — key e.g. `ethereum`

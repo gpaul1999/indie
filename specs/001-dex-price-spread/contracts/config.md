@@ -4,7 +4,6 @@ The built-in default is `crates/dex-spread/config/default.toml`; `--config` repl
 
 ```toml
 [settings]
-interval_secs = 5
 timeout_secs = 3
 
 [chains.arbitrum]

@@ -34,7 +34,7 @@ Telegram as soon as it is known, so nobody has to watch the service.
   so the backlog cannot grow across cycles.
 - **FR-307**: A startup message confirms the job is running (chains, interval, thresholds); a cycle in which no chain
   could be scanned sends a warning message.
-- **FR-308**: `dex-spread scan` and `dex-spread --once` behave as before. `watch` writes no CSV/JSON files.
+- **FR-308**: `dex-spread scan` and `dex-spread` without a subcommand (001) behave as before. `watch` writes no CSV/JSON files.
 
 Read-only (Constitution VI) is unchanged: Telegram is an outbound HTTPS notification, no keys/signing/transactions.
 

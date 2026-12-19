@@ -30,7 +30,7 @@ dropping are unit tests (a local mock HTTP server). The loop was checked end-to-
 |---|---|
 | I. Simplicity First | one subcommand, one module `notify.rs`; no queue, database or dedup (the user chose resend every cycle) |
 | II. Test-First | pure formatting and sender logic tested first; network only at `Telegram::send` |
-| III. Surgical Changes | `scan::run` gained a callback; `scan` and `--once` output unchanged (FR-308) |
+| III. Surgical Changes | `scan::run` gained a callback; `scan` and 001 output unchanged (FR-308) |
 | IV. Exact Financial Math | messages reuse the 002 formatters on `U256` values |
 | V. Chain-Agnostic by Config | thresholds, chains and interval come from the config file, re-read every cycle |
 | VI. Read-Only | Telegram is an outbound notification only; no keys, signing or transactions. Secrets come from env and are kept out of logs (token never in URLs of logged errors, RPC URLs redacted) |

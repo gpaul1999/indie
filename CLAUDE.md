@@ -88,7 +88,7 @@ and each new session starts with full context in under a minute.
 - `.specify/` — spec-kit templates, scripts and `memory/constitution.md`.
 - `.mcp.json` — project MCP servers (Playwright).
 - `crates/dex-spread/` — the only crate; binary `dex-spread` (read-only, no keys/signing — Constitution VI).
-  - `src/{config,dex,price,spread,format}.rs` — feature 001 monitor (`--once`); `dex.rs` holds the `sol!` bindings.
+  - `src/{config,dex,price,spread,format}.rs` — feature 001 monitor (`dex-spread` without subcommand, one table then exit); `dex.rs` holds the `sol!` bindings.
   - `src/scan/` — feature 002 scanner (`scan` subcommand): `config` (scan.toml, validation, CLI overrides),
     `tokens` (token lists → assets via union-find on bridgeInfo), `fetch` (Multicall3 discovery + pinned reads, RPC),
     `valuation` (USD price/TVL, pool choice), `deviation` (venue pairs, filters, sort), `report` (table, CSV, JSON).
@@ -99,7 +99,8 @@ and each new session starts with full context in under a minute.
 - `README.md` — usage.
 
 ## Module status
-- 001 dex-price-spread: MVP (US1, `--once`) done; US2 watch mode and US3 config validation not implemented.
+- 001 dex-price-spread: MVP (US1) done; US2 (refreshing table) dropped 2026-12-19 — `watch` (003) covers it,
+  `--once` flag and `settings.interval_secs` removed; US3 config validation not implemented.
 - 002 multichain-spread-scanner: all code tasks done (US1–US3); live-RPC validation (V1–V9) pending on the
   user's machine — see `specs/002-multichain-spread-scanner/checklists/validation.md`.
 - 003 telegram-watch: `dex-spread watch` done (loop, per-chain streaming of deviations, config reload per cycle,
