@@ -118,7 +118,8 @@ pub async fn fetch_chain(
         Err(first) => {
             block = provider.get_block_number().await?;
             progress(format!(
-                "read failed ({first}); retrying at block {}",
+                "read failed ({}); retrying at block {}",
+                super::redact_url(&first.to_string(), &chain.rpc_url),
                 group(block as usize)
             ));
             read_pools(provider, &found, block, settings).await?

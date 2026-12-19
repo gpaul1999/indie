@@ -1,10 +1,13 @@
 //! Telegram notifications for `watch` (specs/003-telegram-watch FR-303, FR-305, FR-306).
 //! Outbound HTTPS only; the bot token is never written to logs or errors.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::format::format_spread;
 use crate::scan::deviation::{Deviation, DeviationKind};
@@ -94,6 +97,50 @@ impl Telegram {
         }
         unreachable!("the last attempt returns")
     }
+}
+
+/// A queued message. Deviation messages carry their scan cycle; `None` (start, warnings) is never dropped.
+pub struct Outgoing {
+    pub cycle: Option<u64>,
+    pub text: String,
+}
+
+/// Send queued messages `gap` apart until the channel closes. A deviation message from a cycle older than
+/// `current` is dropped, because the newer cycle resends every pair that still deviates. Dropped messages
+/// are reported in one notice before the next message, so the backlog can never grow from cycle to cycle.
+pub async fn run_sender(
+    telegram: Telegram,
+    mut rx: UnboundedReceiver<Outgoing>,
+    current: Arc<AtomicU64>,
+    gap: Duration,
+) {
+    let mut dropped = 0u64;
+    while let Some(msg) = rx.recv().await {
+        if msg
+            .cycle
+            .is_some_and(|c| c < current.load(Ordering::Relaxed))
+        {
+            dropped += 1;
+            continue;
+        }
+        if dropped > 0 {
+            let notice = format!(
+                "⚠ dex-spread: bỏ qua {dropped} tin của vòng quét trước vì gửi không kịp (Telegram ~1 tin/giây). \
+                 Vòng mới gửi lại các cặp còn lệch; tăng min_spread_bps hoặc min_tvl_usd để bớt tin."
+            );
+            send_logged(&telegram, &notice, gap).await;
+            dropped = 0;
+        }
+        send_logged(&telegram, &msg.text, gap).await;
+    }
+}
+
+/// Telegram errors are logged, never fatal (FR-306); then wait `gap` (per-chat rate limit).
+async fn send_logged(telegram: &Telegram, text: &str, gap: Duration) {
+    if let Err(e) = telegram.send(text).await {
+        eprintln!("{e:#}");
+    }
+    tokio::time::sleep(gap).await;
 }
 
 #[cfg(test)]
@@ -275,5 +322,43 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!format!("{err:#}").contains("SECRET"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn sender_drops_stale_cycles_and_reports_it() {
+        let ok = r#"{"ok":true}"#;
+        let (base, server) = mock(vec![(200, ok), (200, ok), (200, ok)]).await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let msg = |cycle, text: &str| Outgoing {
+            cycle,
+            text: text.into(),
+        };
+        tx.send(msg(Some(0), "old 1")).unwrap();
+        tx.send(msg(Some(0), "old 2")).unwrap();
+        tx.send(msg(None, "start")).unwrap();
+        tx.send(msg(Some(1), "new")).unwrap();
+        drop(tx);
+        // Cycle 1 has already started when the sender gets to the queue.
+        let current = Arc::new(AtomicU64::new(1));
+        run_sender(
+            Telegram::new(client(), &base, "t", "1"),
+            rx,
+            current,
+            Duration::ZERO,
+        )
+        .await;
+        let texts: Vec<String> = server
+            .await
+            .unwrap()
+            .iter()
+            .map(|req| {
+                let body: serde_json::Value =
+                    serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+                body["text"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert!(texts[0].contains("bỏ qua 2 tin"), "{texts:?}");
+        assert_eq!(texts[1..], ["start", "new"]);
     }
 }

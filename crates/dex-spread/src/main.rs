@@ -11,6 +11,8 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alloy::providers::{DynProvider, Provider, ProviderBuilder};
@@ -40,7 +42,19 @@ enum Command {
     Scan(scan::config::ScanArgs),
     /// Scan every `settings.watch_interval_secs` and send each deviation to Telegram
     /// (env TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID). The --config file is re-read every cycle.
-    Watch(scan::config::ScanArgs),
+    Watch(WatchArgs),
+}
+
+/// `watch` options: every other setting comes from the config file, which is re-read each cycle,
+/// so no CLI value can shadow a later edit (specs/003-telegram-watch FR-304).
+#[derive(clap::Args)]
+struct WatchArgs {
+    /// Scan config TOML, re-read every cycle [default: built-in config/scan.toml]
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+    /// Token list JSON (Token Lists format); repeatable; replaces the built-in lists
+    #[arg(long = "token-list", value_name = "PATH")]
+    token_list: Vec<PathBuf>,
 }
 
 #[tokio::main]
@@ -101,7 +115,14 @@ async fn fetch_all(
                 observation: Observation::Pending,
             });
             let provider = &providers[venue.chain.as_str()];
-            queries.push(query(provider, venue, token, &chain.quote, timeout));
+            queries.push(query(
+                provider,
+                &chain.rpc_url,
+                venue,
+                token,
+                &chain.quote,
+                timeout,
+            ));
         }
         groups.push(AssetGroup {
             asset: asset.clone(),
@@ -118,6 +139,7 @@ async fn fetch_all(
 
 async fn query(
     provider: &DynProvider,
+    rpc_url: &str,
     venue: &Venue,
     asset: &Token,
     quote: &Token,
@@ -138,7 +160,7 @@ async fn query(
         },
         Ok(Ok(None)) => Observation::NoPool,
         Ok(Err(e)) => Observation::Unavailable {
-            reason: short_reason(&e),
+            reason: short_reason(&scan::redact_url(&e.to_string(), rpc_url)),
         },
         Err(_) => Observation::Unavailable {
             reason: "timeout".into(),
@@ -147,8 +169,7 @@ async fn query(
 }
 
 /// First line of the error, at most 60 characters, so the table stays readable.
-fn short_reason(e: &anyhow::Error) -> String {
-    let text = e.to_string();
+fn short_reason(text: &str) -> String {
     let line = text.lines().next().unwrap_or_default();
     match line.char_indices().nth(60) {
         Some((cut, _)) => format!("{}…", &line[..cut]),
@@ -249,10 +270,17 @@ fn load_scan_inputs(
 }
 
 const TELEGRAM_API: &str = "https://api.telegram.org";
+/// Telegram allows about one message per second per chat.
+const TELEGRAM_MESSAGE_GAP: Duration = Duration::from_millis(1100);
 
 /// `dex-spread watch` (specs/003-telegram-watch): runs until killed; returns an exit code only on
 /// startup errors (2 = invalid options/config/credentials, 1 = HTTP client could not be built).
-async fn run_watch(args: scan::config::ScanArgs) -> i32 {
+async fn run_watch(args: WatchArgs) -> i32 {
+    let args = scan::config::ScanArgs {
+        config: args.config,
+        token_list: args.token_list,
+        ..Default::default()
+    };
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
     let (Some(token), Some(chat_id)) = (env("TELEGRAM_BOT_TOKEN"), env("TELEGRAM_CHAT_ID")) else {
         eprintln!("error: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID");
@@ -279,19 +307,20 @@ async fn run_watch(args: scan::config::ScanArgs) -> i32 {
     let api = env("TELEGRAM_API_URL").unwrap_or_else(|| TELEGRAM_API.to_string());
     let telegram = notify::Telegram::new(client, &api, &token, &chat_id);
 
-    // Messages queue here and go out ≥ 1.1 s apart while the scan keeps running.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    tokio::spawn(async move {
-        while let Some(text) = rx.recv().await {
-            if let Err(e) = telegram.send(&text).await {
-                eprintln!("{e:#}");
-            }
-            tokio::time::sleep(Duration::from_millis(1100)).await;
-        }
-    });
+    // Messages queue here and go out ≥ 1.1 s apart while the scan keeps running; messages of an
+    // older cycle still queued when a new cycle starts are dropped (the new cycle resends them).
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let cycle = Arc::new(AtomicU64::new(0));
+    tokio::spawn(notify::run_sender(
+        telegram,
+        rx,
+        cycle.clone(),
+        TELEGRAM_MESSAGE_GAP,
+    ));
+    let always = |text: String| notify::Outgoing { cycle: None, text };
 
     let s = &config.settings;
-    let _ = tx.send(format!(
+    let _ = tx.send(always(format!(
         "dex-spread watch đã chạy: {} chain ({}), {} venue, mỗi {} phút, báo khi lệch ≥ {} và TVL ≥ {} USD hai bên.",
         config.chains.len(),
         config.chains.keys().cloned().collect::<Vec<_>>().join(", "),
@@ -299,13 +328,19 @@ async fn run_watch(args: scan::config::ScanArgs) -> i32 {
         s.watch_interval_secs / 60,
         format::format_spread(Some(alloy::primitives::U256::from(s.min_spread_bps) * alloy::primitives::U256::from(100u8))),
         format::group_thousands(&s.min_tvl_usd.to_string()),
-    ));
+    )));
 
+    let mut n = 0;
     loop {
+        n += 1;
+        cycle.store(n, Ordering::Relaxed);
         let started = Instant::now();
         let report = scan::run(&config, &lists, |batch| {
             for d in &batch {
-                let _ = tx.send(notify::format_deviation(d));
+                let _ = tx.send(notify::Outgoing {
+                    cycle: Some(n),
+                    text: notify::format_deviation(d),
+                });
             }
         })
         .await;
@@ -322,10 +357,10 @@ async fn run_watch(args: scan::config::ScanArgs) -> i32 {
             report.deviations.len()
         );
         if ok == 0 {
-            let _ = tx.send(format!(
+            let _ = tx.send(always(format!(
                 "⚠ dex-spread: không quét được chain nào lúc {} (RPC lỗi?). Job vẫn chạy tiếp.",
                 scan::report::utc(report.finished_at)
-            ));
+            )));
         }
 
         let interval = Duration::from_secs(config.settings.watch_interval_secs);
@@ -335,5 +370,43 @@ async fn run_watch(args: scan::config::ScanArgs) -> i32 {
             Ok((c, l)) => (config, lists) = (c, l),
             Err(e) => eprintln!("config reload failed, keeping the previous config: {e:#}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_takes_settings_only_from_the_config_file() {
+        let args = Args::try_parse_from([
+            "dex-spread",
+            "watch",
+            "--config",
+            "a.toml",
+            "--token-list",
+            "l.json",
+        ])
+        .unwrap();
+        assert!(matches!(args.command, Some(Command::Watch(_))));
+        // Thresholds, chains, top and out would silently override the file on every reload.
+        for flag in [
+            ["--min-spread-bps", "10"],
+            ["--min-tvl-usd", "1"],
+            ["--chains", "base"],
+            ["--top", "5"],
+            ["--out", "x"],
+        ] {
+            assert!(
+                Args::try_parse_from(["dex-spread", "watch", flag[0], flag[1]]).is_err(),
+                "watch should reject {}",
+                flag[0]
+            );
+        }
+        // scan keeps all its options.
+        assert!(
+            Args::try_parse_from(["dex-spread", "scan", "--min-spread-bps", "10", "--top", "5"])
+                .is_ok()
+        );
     }
 }

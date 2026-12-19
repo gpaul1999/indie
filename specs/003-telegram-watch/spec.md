@@ -15,7 +15,7 @@ Telegram as soon as it is known, so nobody has to watch the service.
 | Message grouping | **One message per deviation pair, sent as soon as that pair is known** — not after the whole scan |
 
 ## Requirements
-- **FR-301**: `dex-spread watch [scan options]` repeats the scan every `settings.watch_interval_secs`
+- **FR-301**: `dex-spread watch [--config PATH] [--token-list PATH]...` repeats the scan every `settings.watch_interval_secs`
   (default 600, ≥ 60), measured start-to-start; a cycle longer than the interval starts the next one immediately.
 - **FR-302**: Each chain is still read at one pinned block (002 FR-011). A deviation is sent as soon as both of its
   chains are done: same-chain pairs right after that chain, cross-chain pairs when the second chain finishes.
@@ -28,7 +28,9 @@ Telegram as soon as it is known, so nobody has to watch the service.
 - **FR-305**: Credentials only from environment: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`; missing → exit 2. The token
   never appears in logs (request errors are logged without URL).
 - **FR-306**: Telegram failures never stop the job: HTTP 429 waits `retry_after` and retries (up to 3 attempts), other
-  errors are logged to stderr. Messages are paced ≥ 1.1 s apart (Telegram per-chat limit).
+  errors are logged to stderr. Messages are paced ≥ 1.1 s apart (Telegram per-chat limit). Deviation messages
+  still queued when the next cycle starts are dropped (that cycle resends them) and one notice reports the count,
+  so the backlog cannot grow across cycles.
 - **FR-307**: A startup message confirms the job is running (chains, interval, thresholds); a cycle in which no chain
   could be scanned sends a warning message.
 - **FR-308**: `dex-spread scan` and `dex-spread --once` behave as before. `watch` writes no CSV/JSON files.
@@ -43,6 +45,9 @@ Read-only (Constitution VI) is unchanged: Telegram is an outbound HTTPS notifica
 - [X] T305 `watch` subcommand in `src/main.rs`: env credentials, startup message, loop with per-cycle config reload, channel to a sender task
 - [X] T306 README section, `deploy/dex-spread-watch.service`, CLAUDE.md, DEVLOG
 - [X] T307 Gates (`fmt --check`, `clippy -D warnings`, `test`) + offline end-to-end (anvil + mock Telegram server)
+- [X] T310 Code-review fixes (2026-12-19): redact RPC URL also on the read-retry log line (`fetch.rs`) and in 001
+  `--once` reasons; `watch` takes only `--config`/`--token-list` (CLI values no longer shadow file edits on
+  reload); stale-cycle messages dropped with a notice (`notify::run_sender`); unused tokio `signal` feature removed
 - [X] T309 Redact RPC URLs (API keys) from chain error reasons — they now reach journald logs (`redact_url`, `src/scan/mod.rs`)
 - [ ] T308 Live run with a real bot on the user's machine (pending user)
 
@@ -53,3 +58,4 @@ Read-only (Constitution VI) is unchanged: Telegram is an outbound HTTPS notifica
 | 2026-12-19 | Both RPCs on closed ports | start message + "không quét được chain nào" warning, job continues |
 | 2026-12-19 | Missing `TELEGRAM_*` env / `--chains solana` | exit 2 with message |
 | 2026-12-19 | `RPC_URL_POLYGON=http://127.0.0.1:9/?apikey=SECRET … scan` | reason shows `<rpc_url>`, `SECRET` absent from stderr and JSON |
+| 2026-12-19 | After review fixes: `--once` with `RPC_URL_ETHEREUM=…?apikey=SECRET` on a closed port; `watch --config` (2-chain file) on anvil + mock Bot API with `apikey=SECRET` in the Ethereum URL | `--once` rows show `<rpc_url>`; watch sent start + 3 deviations (3.03 %, 2.00 %, 1.01 %); `SECRET` absent from all output; `watch --min-spread-bps` rejected by the CLI |

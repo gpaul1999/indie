@@ -87,10 +87,13 @@ TELEGRAM_BOT_TOKEN=123456:ABC... TELEGRAM_CHAT_ID=123456789 cargo run --release 
 
 - **Config changes without restart**: the `--config` file is re-read before every cycle. An invalid edit is
   logged and the last valid config is kept. Without `--config`, the built-in config is used, and changing it
-  needs a rebuild. All `scan` options (`--chains`, `--min-spread-bps`, …) also work with `watch`.
+  needs a rebuild. `watch` accepts only `--config` and `--token-list`. Thresholds, chains and interval are
+  set in the file only, so a command-line value can never override a later edit.
 - **Messages**: a start message confirms the setup. If no chain at all can be scanned in a cycle, a warning
   is sent. Messages go out ≥ 1.1 s apart; a Telegram 429 is waited out and retried. Telegram errors are
-  logged and never stop the job.
+  logged and never stop the job. If a cycle produces more messages than fit before the next cycle
+  (about 500 at 10 minutes), the unsent ones are dropped when the next cycle starts, since that cycle
+  resends every pair still deviating. One notice says how many were dropped.
 - **Secrets**: the bot token, chat id and any RPC URL with an API key come only from environment variables.
   They never appear in logs: RPC URLs in error messages are replaced by `<rpc_url>`.
 - `watch` writes no CSV/JSON files; use `scan` for those. Progress and one summary line per cycle go to stderr.

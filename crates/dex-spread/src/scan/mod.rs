@@ -183,7 +183,7 @@ fn price_chain(
 
 /// Replace the RPC URL (as configured or as normalized by the HTTP client) so API keys embedded in
 /// it never reach logs, Telegram or output files.
-fn redact_url(text: &str, rpc_url: &str) -> String {
+pub(crate) fn redact_url(text: &str, rpc_url: &str) -> String {
     let mut forms = vec![rpc_url.to_string()];
     if let Ok(url) = rpc_url.parse::<reqwest::Url>() {
         forms.push(url.to_string());
