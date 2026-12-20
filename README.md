@@ -36,7 +36,7 @@ cargo run --release -p dex-spread -- scan --config my-scan.toml --token-list my.
 | `--token-list <PATH>` (repeatable) | built-in snapshots | replace the token universe (Token Lists JSON) |
 | `--chains <k1,k2>` | all | scan only these chain keys |
 | `--min-tvl-usd <USD>` | 50000 | minimum pool TVL on **both** sides |
-| `--min-spread-bps <BPS>` | 100 (1 %) | minimum spread |
+| `--min-spread-bps <BPS>` | 300 (3 %) | minimum spread |
 | `--top <N>` | 30 | rows printed; the files always contain every row |
 | `--out <DIR>` | `scans` | output folder |
 

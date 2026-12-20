@@ -618,7 +618,7 @@ pub(crate) mod tests {
         assert_eq!(v["started_at"], "2026-12-16T14:05:09Z");
         assert_eq!(v["finished_at"], "2026-12-16T14:06:40Z");
         assert_eq!(v["settings"]["min_tvl_usd"], 50000);
-        assert_eq!(v["settings"]["min_spread_bps"], 100);
+        assert_eq!(v["settings"]["min_spread_bps"], 300);
         assert_eq!(v["settings"]["suspect_spread_bps"], 5000);
         assert_eq!(v["settings"]["chains"][1], "bnb");
         assert_eq!(v["token_lists"][0]["name"], "Uniswap Labs Default");

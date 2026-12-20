@@ -31,17 +31,17 @@ pub fn reply_key(d: &Deviation) -> String {
 /// One plain-text message per deviation.
 pub fn format_deviation(d: &Deviation) -> String {
     let kind = match d.kind {
-        DeviationKind::CrossChain => "khác chain",
-        DeviationKind::SameChain => "cùng chain",
+        DeviationKind::CrossChain => "🔗 khác chain",
+        DeviationKind::SameChain => "🏠 cùng chain",
     };
     let mut m = format!(
-        "{} lệch {} · {kind}\n",
+        "📊 {} lệch {} · {kind}\n",
         d.low.asset_label,
         format_spread(Some(d.spread_bp100))
     );
-    for (label, v) in [("Rẻ", &d.low), ("Đắt", &d.high)] {
+    for (icon, label, v) in [("🟢", "Rẻ", &d.low), ("🔴", "Đắt", &d.high)] {
         m += &format!(
-            "{label}: {} (phí pool)\n  {} @ {} USD · TVL {} USD\n  pool {} · block {}\n",
+            "{icon} {label}: {} (phí pool)\n  {} @ {} USD · TVL {} USD\n  pool {} · block {}\n",
             venue_label(v),
             v.pair,
             format_usd_adaptive(v.price_usd),
@@ -59,7 +59,7 @@ pub fn format_estimate(d: &Deviation, e: &Estimate) -> String {
     let asset = &d.low.asset_label;
     let t = match &e.result {
         Ok(t) => t,
-        Err(reason) => return format!("{asset} · không ước tính được lợi nhuận: {reason}"),
+        Err(reason) => return format!("⚠ {asset} · không ước tính được lợi nhuận: {reason}"),
     };
     let tried = format!(
         "đã thử {} – {} USD",
@@ -68,10 +68,10 @@ pub fn format_estimate(d: &Deviation, e: &Estimate) -> String {
     );
     let size = group_thousands(&t.size_usd.to_string());
     let mut m = if t.net_usd > I256::ZERO {
-        format!("{asset} · ước tính khi thực hiện: lãi nhất ở lệnh {size} USD ({tried})\n")
+        format!("💰 {asset} · ước tính khi thực hiện: lãi nhất ở lệnh {size} USD ({tried})\n")
     } else {
         format!(
-            "{asset} · ước tính khi thực hiện: không có lãi ở cỡ lệnh nào ({tried}); đỡ lỗ nhất: lệnh {size} USD\n"
+            "📉 {asset} · ước tính khi thực hiện: không có lãi ở cỡ lệnh nào ({tried}); đỡ lỗ nhất: lệnh {size} USD\n"
         )
     };
     let (low, high) = (&d.low, &d.high);
@@ -94,12 +94,12 @@ pub fn format_estimate(d: &Deviation, e: &Estimate) -> String {
             signed_pct(diff_bp100(fill, v.price_usd).unwrap_or_default()),
         )
     };
-    m += &leg("Mua", low, &t.buy, true, t.in_usd);
+    m += &leg("🟢 Mua", low, &t.buy, true, t.in_usd);
     match &t.bridge {
         Bridge::NotNeeded => {}
         Bridge::Quoted(q) => {
             m += &format!(
-                "Cầu {} ({}): {} → {} {} · phí trả thêm {} USD\n",
+                "🌉 Cầu {} ({}): {} → {} {} · phí trả thêm {} USD\n",
                 q.tool,
                 duration(q.duration_secs),
                 amount(t.buy.amount_out, low.asset_token.decimals),
@@ -108,12 +108,12 @@ pub fn format_estimate(d: &Deviation, e: &Estimate) -> String {
                 money(q.extra_usd),
             )
         }
-        Bridge::NotAsked => m += "Cầu: không hỏi giá vì lệnh đã lỗ trước phí cầu\n",
+        Bridge::NotAsked => m += "🌉 Cầu: không hỏi giá vì lệnh đã lỗ trước phí cầu\n",
         Bridge::Failed(reason) => {
-            m += &format!("Cầu: chưa có báo giá ({reason}); kết quả dưới đây chưa trừ phí cầu\n")
+            m += &format!("🌉 Cầu: chưa có báo giá ({reason}); kết quả dưới đây chưa trừ phí cầu\n")
         }
     }
-    m += &leg("Bán", high, &t.sell, false, t.out_usd);
+    m += &leg("🔴 Bán", high, &t.sell, false, t.out_usd);
     let gas = |g: Option<UsdPrice>| {
         g.map_or("chưa tính được".into(), |g| {
             format!("{} USD", money(g))
@@ -121,12 +121,12 @@ pub fn format_estimate(d: &Deviation, e: &Estimate) -> String {
     };
     m += &match d.kind {
         DeviationKind::SameChain => format!(
-            "Gas 2 swap trên {}: {}\n",
+            "⛽ Gas 2 swap trên {}: {}\n",
             low.chain_name,
             gas(t.gas_low_usd.zip(t.gas_high_usd).map(|(a, b)| a + b))
         ),
         DeviationKind::CrossChain => format!(
-            "Gas: {} {} · {} {}\n",
+            "⛽ Gas: {} {} · {} {}\n",
             low.chain_name,
             gas(t.gas_low_usd),
             high.chain_name,
@@ -136,10 +136,10 @@ pub fn format_estimate(d: &Deviation, e: &Estimate) -> String {
     for note in &t.notes {
         m += &format!("⚠ Chưa tính: {note}\n");
     }
-    let label = if t.net_usd > I256::ZERO {
-        "Lãi ròng"
+    let (icon, label) = if t.net_usd > I256::ZERO {
+        ("✅", "Lãi ròng")
     } else {
-        "Lỗ ròng"
+        ("📉", "Lỗ ròng")
     };
     let pct = if t.in_usd.is_zero() {
         U256::ZERO
@@ -148,7 +148,7 @@ pub fn format_estimate(d: &Deviation, e: &Estimate) -> String {
     };
     let sign = if t.net_usd.is_negative() { "−" } else { "+" };
     m += &format!(
-        "{label}: {sign}{} USD ({sign}{} vốn)",
+        "{icon} {label}: {sign}{} USD ({sign}{} vốn)",
         money(t.net_usd.unsigned_abs()),
         format_spread(Some(pct))
     );
@@ -194,7 +194,7 @@ pub fn format_startup(config: &ScanConfig) -> String {
         format!("{} giây", s.watch_interval_secs)
     };
     format!(
-        "dex-spread watch đã chạy: {} chain ({}), {} venue, mỗi {every}, báo khi lệch ≥ {} và TVL ≥ {} USD hai bên; bỏ qua lệch > {} (khả năng sai mapping).",
+        "🚀 dex-spread watch đã chạy: {} chain ({}), {} venue, mỗi {every}, báo khi lệch ≥ {} và TVL ≥ {} USD hai bên; bỏ qua lệch > {} (khả năng sai mapping).",
         config.chains.len(),
         config.chains.keys().cloned().collect::<Vec<_>>().join(", "),
         config.venues.len(),
@@ -408,12 +408,12 @@ mod tests {
     fn message_has_asset_spread_and_both_sides() {
         let m = format_deviation(&deviation());
         let first = m.lines().next().unwrap();
-        assert_eq!(first, "UNI lệch 3.03% · khác chain");
+        assert_eq!(first, "📊 UNI lệch 3.03% · 🔗 khác chain");
         for part in [
-            "Rẻ: Base · Uniswap v3 · 0.3% (phí pool)",
+            "🟢 Rẻ: Base · Uniswap v3 · 0.3% (phí pool)",
             "UNI/WETH @ 5.94 USD · TVL 238,800 USD",
             &format!("pool {} · block 10", Address::with_last_byte(1)),
-            "Đắt: Ethereum · PancakeSwap v3 · 0.25% (phí pool)",
+            "🔴 Đắt: Ethereum · PancakeSwap v3 · 0.25% (phí pool)",
             "UNI/USDC @ 6.12 USD · TVL 612,000 USD",
             &format!("pool {} · block 20", Address::with_last_byte(2)),
         ] {
@@ -486,12 +486,12 @@ mod tests {
         let m = format_estimate(&d, &estimate(cross_chain_trade(&d)));
         assert_eq!(
             m,
-            "UNI · ước tính khi thực hiện: lãi nhất ở lệnh 2,475 USD (đã thử 100 – 100,000 USD)\n\
-             Mua Base · Uniswap v3 · 0.3%: 1.00 WETH → 412.50 UNI · giá khớp 6.00 USD (+1.01% so với giá báo)\n\
-             Cầu Across (~1 phút): 412.50 → 412.00 UNI · phí trả thêm 0.62 USD\n\
-             Bán Ethereum · PancakeSwap v3 · 0.25%: 412.00 UNI → 2,509.08 USDC · giá khớp 6.09 USD (−0.49% so với giá báo)\n\
-             Gas: Base 0.03 USD · Ethereum 3.40 USD\n\
-             Lãi ròng: +30.03 USD (+1.21% vốn)"
+            "💰 UNI · ước tính khi thực hiện: lãi nhất ở lệnh 2,475 USD (đã thử 100 – 100,000 USD)\n\
+             🟢 Mua Base · Uniswap v3 · 0.3%: 1.00 WETH → 412.50 UNI · giá khớp 6.00 USD (+1.01% so với giá báo)\n\
+             🌉 Cầu Across (~1 phút): 412.50 → 412.00 UNI · phí trả thêm 0.62 USD\n\
+             🔴 Bán Ethereum · PancakeSwap v3 · 0.25%: 412.00 UNI → 2,509.08 USDC · giá khớp 6.09 USD (−0.49% so với giá báo)\n\
+             ⛽ Gas: Base 0.03 USD · Ethereum 3.40 USD\n\
+             ✅ Lãi ròng: +30.03 USD (+1.21% vốn)"
         );
     }
 
@@ -510,12 +510,12 @@ mod tests {
         let m = format_estimate(&d, &estimate(t));
         assert_eq!(
             m,
-            "UNI · ước tính khi thực hiện: không có lãi ở cỡ lệnh nào (đã thử 100 – 100,000 USD); đỡ lỗ nhất: lệnh 100 USD\n\
-             Mua Base · Uniswap v3 · 0.3%: 100.00 USDC → 16.00 UNI · giá khớp 6.25 USD (+5.22% so với giá báo)\n\
-             Bán Base · PancakeSwap v3 · 0.25%: 16.00 UNI → 97.92 USDC · giá khớp 6.12 USD (+0.00% so với giá báo)\n\
-             Gas 2 swap trên Base: chưa tính được\n\
+            "📉 UNI · ước tính khi thực hiện: không có lãi ở cỡ lệnh nào (đã thử 100 – 100,000 USD); đỡ lỗ nhất: lệnh 100 USD\n\
+             🟢 Mua Base · Uniswap v3 · 0.3%: 100.00 USDC → 16.00 UNI · giá khớp 6.25 USD (+5.22% so với giá báo)\n\
+             🔴 Bán Base · PancakeSwap v3 · 0.25%: 16.00 UNI → 97.92 USDC · giá khớp 6.12 USD (+0.00% so với giá báo)\n\
+             ⛽ Gas 2 swap trên Base: chưa tính được\n\
              ⚠ Chưa tính: gas Base: chưa có giá WETH\n\
-             Lỗ ròng: −2.08 USD (−2.08% vốn) · chưa đủ chi phí"
+             📉 Lỗ ròng: −2.08 USD (−2.08% vốn) · chưa đủ chi phí"
         );
     }
 
@@ -526,14 +526,14 @@ mod tests {
         t.bridge = Bridge::Failed("li.quest: HTTP 404: No route".into());
         let m = format_estimate(&d, &estimate(t.clone()));
         assert!(
-            m.contains("\nCầu: chưa có báo giá (li.quest: HTTP 404: No route); kết quả dưới đây chưa trừ phí cầu\n"),
+            m.contains("\n🌉 Cầu: chưa có báo giá (li.quest: HTTP 404: No route); kết quả dưới đây chưa trừ phí cầu\n"),
             "{m}"
         );
         assert!(m.ends_with(" · chưa đủ chi phí"), "{m}");
         t.bridge = Bridge::NotAsked;
         let m = format_estimate(&d, &estimate(t));
         assert!(
-            m.contains("\nCầu: không hỏi giá vì lệnh đã lỗ trước phí cầu\n"),
+            m.contains("\n🌉 Cầu: không hỏi giá vì lệnh đã lỗ trước phí cầu\n"),
             "{m}"
         );
         let err = Estimate {
@@ -542,7 +542,7 @@ mod tests {
         };
         assert_eq!(
             format_estimate(&d, &err),
-            "UNI · không ước tính được lợi nhuận: Uniswap v3 trên Base chưa có quoter trong config"
+            "⚠ UNI · không ước tính được lợi nhuận: Uniswap v3 trên Base chưa có quoter trong config"
         );
     }
 
@@ -712,7 +712,7 @@ mod tests {
             "7 chain (arbitrum, avalanche, base, bnb, ethereum, optimism, polygon)",
             "11 venue",
             "mỗi 10 phút",
-            "lệch ≥ 1.00%",
+            "lệch ≥ 3.00%",
             "TVL ≥ 50,000 USD hai bên",
             "bỏ qua lệch > 50.00%",
         ] {

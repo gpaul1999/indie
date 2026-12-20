@@ -5,7 +5,7 @@
 
 [settings]
 min_tvl_usd = 50000
-min_spread_bps = 100         # 1 %
+min_spread_bps = 300         # 3 %
 suspect_spread_bps = 5000    # 50 %
 top = 30
 out_dir = "scans"
