@@ -116,7 +116,9 @@ and each new session starts with full context in under a minute.
 
 ## Known issues
 - The cloud container's proxy blocks the public RPC hosts; live runs happen locally or with `RPC_URL_<CHAIN>`.
-- Public RPCs may rate-limit a full scan (7 chains × 4 requests in flight); lower `settings.batch_size` or use own RPC URLs.
+- Public RPCs may still rate-limit/overload a full scan under load even with `settings.request_gap_ms`
+  pacing and the smaller default `batch_size`; a flaky chain (seen on Polygon) is best fixed with an own
+  RPC URL (`RPC_URL_<CHAIN>`).
 
 ## Skills & toolkits
 Follow the routing table in https://github.com/gpaul1999/base-project-require-skills/blob/main/skills/README.md (§0).

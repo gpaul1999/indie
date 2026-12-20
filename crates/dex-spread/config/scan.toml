@@ -9,8 +9,9 @@ min_spread_bps = 100         # 1 %
 suspect_spread_bps = 5000    # 50 %
 top = 30
 out_dir = "scans"
-batch_size = 300
+batch_size = 250        # 300 can exceed some free RPCs' JSON-RPC response size cap (e.g. Polygon's)
 request_timeout_secs = 20
+request_gap_ms = 300        # delay before each multicall request; spread load over watch_interval_secs
 watch_interval_secs = 600    # `watch`: one scan every 10 minutes
 # `watch` profit estimate (specs/004): trade sizes in USD tried for every deviation; the most profitable is reported.
 trade_sizes_usd = [100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000]

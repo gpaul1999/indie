@@ -472,7 +472,10 @@ async fn quote(
     let run = async {
         let block = rpc.get_block_number().await.context("eth_blockNumber")?;
         crate::scan::fetch::multicall::<IQuoterV2::quoteExactInputSingleCall>(
-            rpc, calls, block, settings,
+            rpc,
+            calls,
+            Some(block),
+            settings,
         )
         .await
     };

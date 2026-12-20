@@ -34,6 +34,9 @@ pub struct ScanSettings {
     /// Calls per multicall request.
     pub batch_size: usize,
     pub request_timeout_secs: u64,
+    /// Delay before each multicall request, to spread load on free public RPCs over the
+    /// watch_interval_secs budget instead of bursting.
+    pub request_gap_ms: u64,
     /// `watch`: seconds from the start of one scan to the start of the next.
     pub watch_interval_secs: u64,
     /// `watch` profit estimate: trade sizes (whole USD, increasing) tried per deviation (specs/004).
@@ -48,8 +51,9 @@ impl Default for ScanSettings {
             suspect_spread_bps: 5_000,
             top: 30,
             out_dir: PathBuf::from("scans"),
-            batch_size: 300,
+            batch_size: 250,
             request_timeout_secs: 20,
+            request_gap_ms: 300,
             watch_interval_secs: 600,
             trade_sizes_usd: vec![
                 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000,
@@ -341,7 +345,7 @@ mod tests {
     fn settings_default_when_omitted() {
         let c = ScanConfig::from_toml("chains = {}\nvenues = []").unwrap();
         assert_eq!(c.settings.min_tvl_usd, 50_000);
-        assert_eq!(c.settings.batch_size, 300);
+        assert_eq!(c.settings.batch_size, 250);
         assert_eq!(c.settings.watch_interval_secs, 600);
         assert_eq!(c.settings.trade_sizes_usd.len(), 10);
     }

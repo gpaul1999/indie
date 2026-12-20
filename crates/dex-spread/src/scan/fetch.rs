@@ -100,8 +100,10 @@ pub async fn fetch_chain(
             (c.address, Bytes::from(input.abi_encode()))
         })
         .collect();
-    let latest = provider.get_block_number().await?;
-    let pools = multicall::<IV3Factory::getPoolCall>(provider, calls, latest, settings).await?;
+    // Unpinned: a factory's pool address for a pair never changes once set, and pinning it would
+    // risk "archive access" rejections from free RPCs on a chain fast enough (e.g. Arbitrum) that a
+    // large candidate list takes a while to get through in batches.
+    let pools = multicall::<IV3Factory::getPoolCall>(provider, calls, None, settings).await?;
     let candidate_count = candidates.len();
     let found: Vec<Found> = candidates
         .into_iter()
@@ -193,9 +195,9 @@ async fn read_pools(
         .collect();
 
     let (uni_res, pancake_res, balances) = futures::try_join!(
-        multicall::<IUniswapV3Pool::slot0Call>(provider, uni_calls, block, settings),
-        multicall::<IPancakeV3Pool::slot0Call>(provider, pancake_calls, block, settings),
-        multicall::<IERC20::balanceOfCall>(provider, balance_calls, block, settings),
+        multicall::<IUniswapV3Pool::slot0Call>(provider, uni_calls, Some(block), settings),
+        multicall::<IPancakeV3Pool::slot0Call>(provider, pancake_calls, Some(block), settings),
+        multicall::<IERC20::balanceOfCall>(provider, balance_calls, Some(block), settings),
     )?;
 
     let mut sqrt: Vec<Option<U256>> = vec![None; found.len()];
@@ -212,16 +214,18 @@ async fn read_pools(
         .collect())
 }
 
-/// Run `calls` through Multicall3 `aggregate3` at `block`, `batch_size` calls per request, at most
-/// `IN_FLIGHT` requests at a time, each bounded by the timeout and retried once after 1 s. Per-call failures
+/// Run `calls` through Multicall3 `aggregate3` at `block` (or the provider's own "latest" when
+/// `None`), `batch_size` calls per request, at most `IN_FLIGHT` requests at a time and
+/// `request_gap_ms` apart, each bounded by the timeout and retried once after 1 s. Per-call failures
 /// (revert, undecodable return) come back as `None`; a request that fails twice fails the whole call.
 pub(crate) async fn multicall<D: SolCall + 'static>(
     provider: &DynProvider,
     calls: Vec<(Address, Bytes)>,
-    block: u64,
+    block: Option<u64>,
     settings: &ScanSettings,
 ) -> Result<Vec<Option<D::Return>>> {
     let timeout = Duration::from_secs(settings.request_timeout_secs);
+    let gap = Duration::from_millis(settings.request_gap_ms);
     // Owned chunks: a closure over borrowed slices is not `Send` for every lifetime, which breaks
     // callers inside `tokio::spawn`.
     let chunks: Vec<Vec<(Address, Bytes)>> = calls
@@ -230,19 +234,25 @@ pub(crate) async fn multicall<D: SolCall + 'static>(
         .collect();
     let results: Vec<Vec<Option<D::Return>>> = stream::iter(chunks)
         .map(|chunk| async move {
+            // A scan has the whole watch_interval_secs to finish; spacing batches out, not just
+            // capping concurrency, keeps free public RPCs from seeing a request burst.
+            tokio::time::sleep(gap).await;
             let mut last = anyhow!("no attempt");
             for attempt in 0..2 {
                 if attempt > 0 {
                     // Back off once; public endpoints rate-limit bursts.
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-                let builder = provider
-                    .multicall()
-                    .dynamic::<D>()
-                    .extend_calls(chunk.iter().map(|(target, input)| {
-                        CallItem::<D>::new(*target, input.clone()).with_failure_allowed()
-                    }))
-                    .block(block.into());
+                let mut builder =
+                    provider
+                        .multicall()
+                        .dynamic::<D>()
+                        .extend_calls(chunk.iter().map(|(target, input)| {
+                            CallItem::<D>::new(*target, input.clone()).with_failure_allowed()
+                        }));
+                if let Some(block) = block {
+                    builder = builder.block(block.into());
+                }
                 match tokio::time::timeout(timeout, builder.aggregate3()).await {
                     Ok(Ok(out)) => return Ok(out.into_iter().map(Result::ok).collect()),
                     Ok(Err(e)) => last = e.into(),
