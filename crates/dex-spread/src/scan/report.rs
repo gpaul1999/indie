@@ -107,10 +107,6 @@ pub fn render_terminal(report: &ScanReport, top: usize) -> String {
             "TVL dear",
         ]);
         for (i, d) in report.deviations.iter().take(top).enumerate() {
-            let mut spread = format_spread(Some(d.spread_bp100));
-            if d.suspect {
-                spread += " ⚠ suspect";
-            }
             table.add_row([
                 (i + 1).to_string(),
                 d.low.asset_label.clone(),
@@ -121,7 +117,7 @@ pub fn render_terminal(report: &ScanReport, top: usize) -> String {
                 d.high.pair.clone(),
                 format_usd_adaptive(d.high.price_usd),
                 d.kind.as_str().to_string(),
-                spread,
+                format_spread(Some(d.spread_bp100)),
                 format_usd_whole(d.low.tvl_usd),
                 format_usd_whole(d.high.tvl_usd),
             ]);
@@ -244,7 +240,6 @@ pub fn write_csv(report: &ScanReport, out: impl Write) -> anyhow::Result<()> {
         "asset",
         "type",
         "spread_pct",
-        "suspect",
         "low_chain",
         "low_dex",
         "low_fee_bps",
@@ -279,7 +274,6 @@ pub fn write_csv(report: &ScanReport, out: impl Write) -> anyhow::Result<()> {
             d.low.asset_label.clone(),
             d.kind.as_str().to_string(),
             spread_pct(d.spread_bp100),
-            d.suspect.to_string(),
         ];
         record.extend(side(&d.low));
         record.extend(side(&d.high));
@@ -351,7 +345,6 @@ pub fn write_json(report: &ScanReport, mut out: impl Write) -> anyhow::Result<()
             "asset": d.low.asset_label,
             "type": d.kind.as_str(),
             "spread_pct": spread_pct(d.spread_bp100),
-            "suspect": d.suspect,
             "low": venue(&d.low),
             "high": venue(&d.high),
         })).collect::<Vec<_>>(),
@@ -448,17 +441,17 @@ pub(crate) mod tests {
         );
         high.pair = "ARB/WETH".into();
         high.block = 200;
-        let mut suspect_low = venue_price(
+        let mut big_low = venue_price(
             "Base",
             "PancakeSwap v3",
             2500,
             U256::from(5u64) * e(17),
             60_000,
         );
-        suspect_low.asset_label = "FOO, Inc".into();
-        let mut suspect_high = suspect_low.clone();
-        suspect_high.chain_name = "BNB Chain".into();
-        suspect_high.price_usd = e(18);
+        big_low.asset_label = "FOO, Inc".into();
+        let mut big_high = big_low.clone();
+        big_high.chain_name = "BNB Chain".into();
+        big_high.price_usd = e(18);
         let mut ok = ChainCoverage::new("arbitrum", "Arbitrum");
         ok.block = Some(412_345_678);
         ok.candidates = 812;
@@ -483,18 +476,16 @@ pub(crate) mod tests {
             venue_prices: vec![low.clone(), high.clone()],
             deviations: vec![
                 Deviation {
-                    low: suspect_low,
-                    high: suspect_high,
+                    low: big_low,
+                    high: big_high,
                     kind: DeviationKind::CrossChain,
                     spread_bp100: U256::from(1_000_000u64),
-                    suspect: true,
                 },
                 Deviation {
                     low,
                     high,
                     kind: DeviationKind::CrossChain,
                     spread_bp100: U256::from(12_000u64),
-                    suspect: false,
                 },
             ],
         }
@@ -533,14 +524,11 @@ pub(crate) mod tests {
         ] {
             assert!(row.contains(cell), "row lacks {cell}: {row}");
         }
-        let suspect = out
+        let big = out
             .lines()
             .find(|l| l.contains("Base · PancakeSwap v3 · 0.25%"))
             .unwrap();
-        assert!(
-            suspect.contains("100.00% ⚠ suspect") && suspect.contains("0.5000"),
-            "{suspect}"
-        );
+        assert!(big.contains("100.00%") && big.contains("0.5000"), "{big}");
         let cov = out
             .lines()
             .find(|l| l.contains("Arbitrum") && l.contains("block"))
@@ -564,7 +552,7 @@ pub(crate) mod tests {
     #[test]
     fn terminal_shows_only_top_rows() {
         let out = render_terminal(&sample_report(), 1);
-        assert!(out.contains("⚠ suspect"));
+        assert!(out.contains("100.00%"));
         assert!(!out.contains("ARB/WETH"));
         assert!(out.contains("top 1 of 2"));
     }
@@ -604,19 +592,19 @@ pub(crate) mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0],
-            "rank,asset,type,spread_pct,suspect,low_chain,low_dex,low_fee_bps,low_pair,low_pool,low_price_usd,low_tvl_usd,high_chain,high_dex,high_fee_bps,high_pair,high_pool,high_price_usd,high_tvl_usd,low_block,high_block"
+            "rank,asset,type,spread_pct,low_chain,low_dex,low_fee_bps,low_pair,low_pool,low_price_usd,low_tvl_usd,high_chain,high_dex,high_fee_bps,high_pair,high_pool,high_price_usd,high_tvl_usd,low_block,high_block"
         );
         let pool = Address::with_last_byte(1).to_string();
         assert_eq!(
             lines[1],
             format!(
-                "1,\"FOO, Inc\",cross-chain,100.0000,true,Base,PancakeSwap v3,25,ARB/USDC,{pool},0.500000000000000000,60000.00,BNB Chain,PancakeSwap v3,25,ARB/USDC,{pool},1.000000000000000000,60000.00,100,100"
+                "1,\"FOO, Inc\",cross-chain,100.0000,Base,PancakeSwap v3,25,ARB/USDC,{pool},0.500000000000000000,60000.00,BNB Chain,PancakeSwap v3,25,ARB/USDC,{pool},1.000000000000000000,60000.00,100,100"
             )
         );
         assert_eq!(
             lines[2],
             format!(
-                "2,ARB,cross-chain,1.2000,false,Arbitrum,Uniswap v3,5,ARB/USDC,{pool},1.000000000000000000,2000000.00,Ethereum,Uniswap v3,30,ARB/WETH,{pool},1.012000000000000000,400000.00,100,200"
+                "2,ARB,cross-chain,1.2000,Arbitrum,Uniswap v3,5,ARB/USDC,{pool},1.000000000000000000,2000000.00,Ethereum,Uniswap v3,30,ARB/WETH,{pool},1.012000000000000000,400000.00,100,200"
             )
         );
         assert_eq!(lines.len(), 3);
@@ -658,7 +646,6 @@ pub(crate) mod tests {
         assert_eq!(d["asset"], "ARB");
         assert_eq!(d["type"], "cross-chain");
         assert_eq!(d["spread_pct"], "1.2000");
-        assert_eq!(d["suspect"], false);
         assert_eq!(d["low"]["chain"], "arbitrum");
         assert_eq!(d["high"]["block"], 200);
     }

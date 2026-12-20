@@ -39,9 +39,6 @@ pub fn format_deviation(d: &Deviation) -> String {
         d.low.asset_label,
         format_spread(Some(d.spread_bp100))
     );
-    if d.suspect {
-        m += "⚠ suspect (có thể sai mapping token hoặc pool rỗng)\n";
-    }
     for (label, v) in [("Rẻ", &d.low), ("Đắt", &d.high)] {
         m += &format!(
             "{label}: {} (phí pool)\n  {} @ {} USD · TVL {} USD\n  pool {} · block {}\n",
@@ -197,7 +194,7 @@ pub fn format_startup(config: &ScanConfig) -> String {
         format!("{} giây", s.watch_interval_secs)
     };
     format!(
-        "dex-spread watch đã chạy: {} chain ({}), {} venue, mỗi {every}, báo khi lệch ≥ {} và TVL ≥ {} USD hai bên; đánh dấu suspect > {}.",
+        "dex-spread watch đã chạy: {} chain ({}), {} venue, mỗi {every}, báo khi lệch ≥ {} và TVL ≥ {} USD hai bên; bỏ qua lệch > {} (khả năng sai mapping).",
         config.chains.len(),
         config.chains.keys().cloned().collect::<Vec<_>>().join(", "),
         config.venues.len(),
@@ -390,7 +387,7 @@ mod tests {
         }
     }
 
-    fn deviation(suspect: bool) -> Deviation {
+    fn deviation() -> Deviation {
         Deviation {
             low: side("Base", "Uniswap v3", 3000, "UNI/WETH", 594, 238_800, 1),
             high: side(
@@ -404,13 +401,12 @@ mod tests {
             ),
             kind: DeviationKind::CrossChain,
             spread_bp100: U256::from(30_303u64),
-            suspect,
         }
     }
 
     #[test]
     fn message_has_asset_spread_and_both_sides() {
-        let m = format_deviation(&deviation(false));
+        let m = format_deviation(&deviation());
         let first = m.lines().next().unwrap();
         assert_eq!(first, "UNI lệch 3.03% · khác chain");
         for part in [
@@ -423,14 +419,6 @@ mod tests {
         ] {
             assert!(m.contains(part), "missing {part:?} in\n{m}");
         }
-        assert!(!m.contains("suspect"));
-        let mut same = deviation(true);
-        same.kind = DeviationKind::SameChain;
-        let m = format_deviation(&same);
-        assert!(
-            m.starts_with("UNI lệch 3.03% · cùng chain\n⚠ suspect"),
-            "{m}"
-        );
     }
 
     fn usd(whole: u64) -> U256 {
@@ -439,7 +427,7 @@ mod tests {
 
     /// UNI bought on Base with WETH (at 2,475 USD), sold on Ethereum for USDC.
     fn uni_deviation() -> Deviation {
-        let mut d = deviation(false);
+        let mut d = deviation();
         for v in [&mut d.low, &mut d.high] {
             v.asset_token = test_token("UNI", 18);
         }
@@ -726,7 +714,7 @@ mod tests {
             "mỗi 10 phút",
             "lệch ≥ 1.00%",
             "TVL ≥ 50,000 USD hai bên",
-            "suspect > 50.00%",
+            "bỏ qua lệch > 50.00%",
         ] {
             assert!(m.contains(part), "missing {part:?} in {m}");
         }

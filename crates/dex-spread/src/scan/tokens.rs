@@ -118,12 +118,13 @@ pub fn parse_list(json: &str) -> Result<TokenList> {
     })
 }
 
-const EMBEDDED: [&str; 5] = [
+const EMBEDDED: [&str; 6] = [
     include_str!("../../data/tokenlists/uniswap-default.tokenlist.json"),
     include_str!("../../data/tokenlists/pancakeswap-extended.json"),
     include_str!("../../data/tokenlists/pancakeswap-eth-default.json"),
     include_str!("../../data/tokenlists/pancakeswap-arbitrum-default.json"),
     include_str!("../../data/tokenlists/pancakeswap-base-default.json"),
+    include_str!("../../data/tokenlists/coingecko-merged.json"),
 ];
 
 /// The vendored snapshots (data/tokenlists/SOURCES.md), parsed.

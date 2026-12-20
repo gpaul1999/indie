@@ -29,7 +29,6 @@ pub struct Deviation {
     pub kind: DeviationKind,
     /// percent × 10^4
     pub spread_bp100: U256,
-    pub suspect: bool,
 }
 
 /// One row per unordered pair of venue prices of the same asset, filtered and sorted (data-model.md).
@@ -56,7 +55,10 @@ pub fn deviations(prices: &[VenuePrice], settings: &ScanSettings) -> Vec<Deviati
             let Some(spread_bp100) = spread_bp100(low.price_usd, high.price_usd) else {
                 continue;
             };
-            if spread_bp100 < min_spread {
+            // Above suspect_spread_bps is near-certainly a bad mapping (symbol collision,
+            // mismatched decimals, empty-liquidity pool) rather than a real spread; drop it
+            // rather than report a number nobody could act on.
+            if spread_bp100 < min_spread || spread_bp100 > suspect_above {
                 continue;
             }
             out.push(Deviation {
@@ -68,7 +70,6 @@ pub fn deviations(prices: &[VenuePrice], settings: &ScanSettings) -> Vec<Deviati
                     DeviationKind::CrossChain
                 },
                 spread_bp100,
-                suspect: spread_bp100 > suspect_above,
             });
         }
     }
@@ -209,18 +210,16 @@ mod tests {
     }
 
     #[test]
-    fn suspect_above_threshold_only() {
+    fn above_suspect_threshold_is_dropped() {
         let prices = [
             vp(0, "A", 0, "x", 1_000, 5_000),
-            vp(0, "A", 1, "y", 1_500, 5_000), // exactly 50 % → not suspect
+            vp(0, "A", 1, "y", 1_500, 5_000), // exactly 50 % → kept
             vp(1, "B", 2, "x", 1_000, 5_000),
-            vp(1, "B", 3, "y", 1_501, 5_000),
+            vp(1, "B", 3, "y", 1_501, 5_000), // just above 50 % → dropped
         ];
         let d = deviations(&prices, &settings());
-        let a = d.iter().find(|x| x.low.asset_label == "A").unwrap();
-        let b = d.iter().find(|x| x.low.asset_label == "B").unwrap();
-        assert!(!a.suspect);
-        assert!(b.suspect);
+        assert!(d.iter().any(|x| x.low.asset_label == "A"));
+        assert!(!d.iter().any(|x| x.low.asset_label == "B"));
     }
 
     #[test]

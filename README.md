@@ -9,9 +9,10 @@ JSON-RPC `eth_call`s. It never holds keys, signs anything or sends transactions.
 
 ## Scanner
 
-`scan` takes every token from the vendored token lists (Uniswap default list and PancakeSwap lists, see
-`crates/dex-spread/data/tokenlists/SOURCES.md`). It groups the same token across chains using the lists'
-`bridgeInfo`, then looks up its Uniswap v3 and PancakeSwap v3 pools against each chain's stablecoins and
+`scan` takes every token from the vendored token lists (Uniswap default list, PancakeSwap lists, and a
+CoinGecko-derived cross-chain list, see `crates/dex-spread/data/tokenlists/SOURCES.md`). It groups the
+same token across chains using the lists' `bridgeInfo`, then looks up its Uniswap v3 and PancakeSwap v3
+pools against each chain's stablecoins and
 wrapped native token on 7 EVM chains (Ethereum, Arbitrum, Base, BNB Chain, Optimism, Polygon, Avalanche).
 For each pool it reads the price and both token balances at one pinned block per chain. It then reports
 every pair of venues, cross-chain and same-chain, where the same token's USD price differs, with the
@@ -39,8 +40,8 @@ cargo run --release -p dex-spread -- scan --config my-scan.toml --token-list my.
 | `--top <N>` | 30 | rows printed; the files always contain every row |
 | `--out <DIR>` | `scans` | output folder |
 
-Spreads above 50 % (`suspect_spread_bps`) are flagged `⚠ suspect`. They are usually a wrong token mapping
-or a dust pool, not an opportunity.
+Spreads above 50 % (`suspect_spread_bps`) are dropped, not reported. They are near-certainly a wrong
+token mapping or a dust pool, not an opportunity.
 
 **RPC endpoints**: the defaults are public publicnode.com endpoints. Override any chain with
 `RPC_URL_<CHAIN KEY>`, for example `RPC_URL_ETHEREUM=https://…`. Keep URLs that contain API keys in
@@ -70,8 +71,8 @@ Contracts: [CLI](specs/002-multichain-spread-scanner/contracts/cli-scan.md) ·
 and sends **one Telegram message per deviation**. Each message gives the asset, spread %, cross-/same-chain,
 and for both sides chain · DEX · fee, pair, price, TVL, pool address and block. A pair is sent as soon as both
 of its chains have been read, without waiting for the whole scan. Every cycle sends every pair above the
-thresholds again; there is no deduplication. The thresholds are the scan's `min_spread_bps` and
-`min_tvl_usd`, and suspect rows are included.
+thresholds again; there is no deduplication. The thresholds are the scan's `min_spread_bps`,
+`min_tvl_usd` and `suspect_spread_bps` (see above — spreads above it are dropped).
 
 Each alert gets a reply with the **estimated profit of executing it** (buy on the cheaper pool, bridge
 if the chains differ, sell on the dearer pool), built from live quotes rather than the spot price:
