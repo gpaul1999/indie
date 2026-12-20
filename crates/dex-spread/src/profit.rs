@@ -76,6 +76,13 @@ pub struct Estimate {
     pub result: Result<Trade, String>,
 }
 
+impl Estimate {
+    /// Worth alerting on: a trade was found and nets more than it costs.
+    pub fn is_profitable(&self) -> bool {
+        matches!(&self.result, Ok(t) if t.net_usd > I256::ZERO)
+    }
+}
+
 /// Token base units worth `usd` whole USD at `token_usd` (USD ×10^18 per whole token). Rounded down;
 /// `None` for a zero price or overflow.
 pub fn usd_to_amount(usd: u64, token_usd: UsdPrice, decimals: u8) -> Option<U256> {
@@ -633,6 +640,36 @@ mod tests {
         let sell = swap(U256::from(165u64) * e(18), U256::from(33u64) * e(16));
         let t = value_trade(1_000, buy, sell, &low, &high, Some(usd(3)), Some(usd(2)));
         assert_eq!(t.net_usd, signed_usd(-1_500));
+    }
+
+    #[test]
+    fn estimate_is_profitable_only_when_trade_result_is_positive() {
+        let low = side("base", "USDC", 6, usd(1));
+        let high = side("ethereum", "WETH", 18, usd(3_000));
+        let buy = swap(U256::from(1_000u64) * e(6), U256::from(165u64) * e(18));
+        let sell = swap(U256::from(165u64) * e(18), U256::from(34u64) * e(16));
+        let profit = value_trade(1_000, buy, sell, &low, &high, Some(usd(3)), Some(usd(2)));
+        assert!(profit.net_usd > I256::ZERO);
+        let est = Estimate {
+            sizes: (1_000, 1_000),
+            result: Ok(profit),
+        };
+        assert!(est.is_profitable());
+
+        let sell = swap(U256::from(165u64) * e(18), U256::from(33u64) * e(16));
+        let loss = value_trade(1_000, buy, sell, &low, &high, Some(usd(3)), Some(usd(2)));
+        assert!(loss.net_usd < I256::ZERO);
+        let est = Estimate {
+            sizes: (1_000, 1_000),
+            result: Ok(loss),
+        };
+        assert!(!est.is_profitable());
+
+        let est = Estimate {
+            sizes: (1_000, 1_000),
+            result: Err("no quote".into()),
+        };
+        assert!(!est.is_profitable());
     }
 
     #[test]

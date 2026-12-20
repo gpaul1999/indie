@@ -357,12 +357,14 @@ async fn run_watch(args: WatchArgs) -> i32 {
                 );
                 tokio::spawn(async move {
                     let estimate = profit::estimate(&estimates, &d, &native_usd).await;
-                    let _ = tx.send(notify::Outgoing {
-                        cycle: Some(n),
-                        text: notify::format_estimate(&d, &estimate),
-                        reply_key: None,
-                        reply_to_key: Some(notify::reply_key(&d)),
-                    });
+                    if estimate.is_profitable() {
+                        let _ = tx.send(notify::Outgoing {
+                            cycle: Some(n),
+                            text: notify::format_estimate(&d, &estimate),
+                            reply_key: None,
+                            reply_to_key: Some(notify::reply_key(&d)),
+                        });
+                    }
                 });
             }
         })

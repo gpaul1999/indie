@@ -74,8 +74,10 @@ of its chains have been read, without waiting for the whole scan. Every cycle se
 thresholds again; there is no deduplication. The thresholds are the scan's `min_spread_bps`,
 `min_tvl_usd` and `suspect_spread_bps` (see above — spreads above it are dropped).
 
-Each alert gets a reply with the **estimated profit of executing it** (buy on the cheaper pool, bridge
-if the chains differ, sell on the dearer pool), built from live quotes rather than the spot price:
+Each alert that nets a positive estimated profit gets a reply with that **estimated profit of executing
+it** (buy on the cheaper pool, bridge if the chains differ, sell on the dearer pool), built from live
+quotes rather than the spot price; a loss, or an estimate that failed (no quote, no gas price), is not
+sent, to keep the chat to alerts worth acting on:
 
 - **Swaps, slippage included**: each pool's own QuoterV2 (`quoteExactInputSingle`, the simulation DEX
   interfaces use for "you receive"), for every size in `settings.trade_sizes_usd` (default 100 → 100,000
