@@ -1,6 +1,6 @@
 # Built-in configuration for `dex-spread scan`.
 # Addresses verified in specs/002-multichain-spread-scanner/research.md (R2, R3, R8);
-# QuoterV2 addresses in specs/004-execution-profit/research.md (R2).
+# QuoterV2 addresses in specs/004-execution-profit/research.md (R2); routers in specs/005-trade-execution/research.md (R1).
 # Override any chain's endpoint with RPC_URL_<CHAIN KEY>, e.g. RPC_URL_POLYGON.
 
 [settings]
@@ -14,12 +14,14 @@ request_timeout_secs = 20
 request_gap_ms = 300        # delay before each multicall request; spread load over watch_interval_secs
 watch_interval_secs = 600    # `watch`: one scan every 10 minutes
 # `watch` profit estimate (specs/004): trade sizes in USD tried for every deviation; the most profitable is reported.
-trade_sizes_usd = [100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000]
+trade_sizes_usd = [10, 20, 50, 100, 200, 500, 1000]
 
 [chains.ethereum]
 name = "Ethereum"
 chain_id = 1
 rpc_url = "https://ethereum-rpc.publicnode.com"
+explorer = "https://etherscan.io"
+send_rpc_url = "https://rpc.flashbots.net"   # Flashbots Protect: no public mempool (specs/005 D7)
 wrapped_native = { symbol = "WETH", address = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", decimals = 18 }
 stables = [
   { symbol = "USDC", address = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", decimals = 6 },
@@ -30,6 +32,7 @@ stables = [
 name = "Arbitrum"
 chain_id = 42161
 rpc_url = "https://arbitrum-one-rpc.publicnode.com"
+explorer = "https://arbiscan.io"
 l1_fee = "arbitrum"           # L2 data fee via NodeInterface (specs/004 research R3)
 wrapped_native = { symbol = "WETH", address = "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", decimals = 18 }
 stables = [
@@ -40,6 +43,7 @@ stables = [
 name = "Base"
 chain_id = 8453
 rpc_url = "https://base-rpc.publicnode.com"
+explorer = "https://basescan.org"
 l1_fee = "op_stack"           # L2 data fee via GasPriceOracle (specs/004 research R3)
 wrapped_native = { symbol = "WETH", address = "0x4200000000000000000000000000000000000006", decimals = 18 }
 stables = [
@@ -51,6 +55,7 @@ stables = [
 name = "BNB Chain"
 chain_id = 56
 rpc_url = "https://bsc-rpc.publicnode.com"
+explorer = "https://bscscan.com"
 wrapped_native = { symbol = "WBNB", address = "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", decimals = 18 }
 stables = [
   { symbol = "USDT", address = "0x55d398326f99059fF775485246999027B3197955", decimals = 18 },
@@ -61,6 +66,7 @@ stables = [
 name = "Optimism"
 chain_id = 10
 rpc_url = "https://optimism-rpc.publicnode.com"
+explorer = "https://optimistic.etherscan.io"
 l1_fee = "op_stack"
 wrapped_native = { symbol = "WETH", address = "0x4200000000000000000000000000000000000006", decimals = 18 }
 stables = [
@@ -72,6 +78,7 @@ stables = [
 name = "Polygon"
 chain_id = 137
 rpc_url = "https://polygon-bor-rpc.publicnode.com"
+explorer = "https://polygonscan.com"
 wrapped_native = { symbol = "WPOL", address = "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270", decimals = 18 }
 stables = [
   { symbol = "USDC", address = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", decimals = 6 },
@@ -82,6 +89,7 @@ stables = [
 name = "Avalanche"
 chain_id = 43114
 rpc_url = "https://avalanche-c-chain-rpc.publicnode.com"
+explorer = "https://snowtrace.io"
 wrapped_native = { symbol = "WAVAX", address = "0xB31f66AA3C1e785363F0875A1B74E27b85FD66c7", decimals = 18 }
 stables = [
   { symbol = "USDC", address = "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E", decimals = 6 },
@@ -95,6 +103,7 @@ kind = "uniswap_v3"
 chain = "ethereum"
 factory = "0x1F98431c8aD98523631AE4a59f267346ea31F984"
 quoter = "0x61fFE014bA17989E743c5F6cB21bF9697530B21e"
+router = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
 
 [[venues]]
 name = "Uniswap v3"
@@ -102,6 +111,7 @@ kind = "uniswap_v3"
 chain = "arbitrum"
 factory = "0x1F98431c8aD98523631AE4a59f267346ea31F984"
 quoter = "0x61fFE014bA17989E743c5F6cB21bF9697530B21e"
+router = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
 
 [[venues]]
 name = "Uniswap v3"
@@ -109,6 +119,7 @@ kind = "uniswap_v3"
 chain = "base"
 factory = "0x33128a8fC17869897dcE68Ed026d694621f6FDfD"
 quoter = "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a"
+router = "0x2626664c2603336E57B271c5C0b26F421741e481"
 
 [[venues]]
 name = "Uniswap v3"
@@ -116,6 +127,7 @@ kind = "uniswap_v3"
 chain = "bnb"
 factory = "0xdB1d10011AD0Ff90774D0C6Bb92e5C5c8b4461F7"
 quoter = "0x78D78E420Da98ad378D7799bE8f4AF69033EB077"
+router = "0xB971eF87ede563556b2ED4b1C0b0019111Dd85d2"
 
 [[venues]]
 name = "Uniswap v3"
@@ -123,6 +135,7 @@ kind = "uniswap_v3"
 chain = "optimism"
 factory = "0x1F98431c8aD98523631AE4a59f267346ea31F984"
 quoter = "0x61fFE014bA17989E743c5F6cB21bF9697530B21e"
+router = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
 
 [[venues]]
 name = "Uniswap v3"
@@ -130,6 +143,7 @@ kind = "uniswap_v3"
 chain = "polygon"
 factory = "0x1F98431c8aD98523631AE4a59f267346ea31F984"
 quoter = "0x61fFE014bA17989E743c5F6cB21bF9697530B21e"
+router = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
 
 [[venues]]
 name = "Uniswap v3"
@@ -137,6 +151,7 @@ kind = "uniswap_v3"
 chain = "avalanche"
 factory = "0x740b1c1de25031C31FF4fC9A62f554A55cdC1baD"
 quoter = "0xbe0F5544EC67e9B3b2D979aaA43f18Fd87E6257F"
+router = "0xbb00FF08d01D300023C629E8fFfFcb65A5a578cE"
 
 # --- PancakeSwap v3 (same factory on all four chains) ---
 [[venues]]
@@ -145,6 +160,7 @@ kind = "pancake_v3"
 chain = "ethereum"
 factory = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
 quoter = "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997"
+router = "0x13f4EA83D0bd40E75C8222255bc855a974568Dd4"
 
 [[venues]]
 name = "PancakeSwap v3"
@@ -152,6 +168,7 @@ kind = "pancake_v3"
 chain = "arbitrum"
 factory = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
 quoter = "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997"
+router = "0x32226588378236Fd0c7c4053999F88aC0e5cAc77"
 
 [[venues]]
 name = "PancakeSwap v3"
@@ -159,6 +176,7 @@ kind = "pancake_v3"
 chain = "base"
 factory = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
 quoter = "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997"
+router = "0x678Aa4bF4E210cf2166753e054d5b7c31cc7fa86"
 
 [[venues]]
 name = "PancakeSwap v3"
@@ -166,3 +184,17 @@ kind = "pancake_v3"
 chain = "bnb"
 factory = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
 quoter = "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997"
+router = "0x13f4EA83D0bd40E75C8222255bc855a974568Dd4"
+
+# `watch` automatic trading (specs/005-trade-execution). "off" = never trade; "dry_run" = every check runs and the
+# planned transactions are reported, nothing is signed; "live" = sign and send (needs env WALLET_PRIVATE_KEY).
+[execution]
+mode = "off"
+max_trade_usd = 1000         # largest trade
+min_profit_usd = 1           # net profit each trade must keep at the worst prices its swaps accept
+gas_reserve_usd = 10         # native coin never wrapped for trading, kept for gas
+max_daily_loss_usd = 50      # realized losses in 24 h that pause trading
+cooldown_secs = 3600         # skip an asset this long after a failed or abandoned trade
+ask_timeout_secs = 300       # leg failed halfway: wait this long for "Bán ngay"/"Giữ", then sell back
+sell_back_slippage_bps = 100 # sell-back accepts at most 1 % below a fresh quote
+bridge_timeout_secs = 1800   # report a bridge taking longer than this (polling continues up to 2 h)

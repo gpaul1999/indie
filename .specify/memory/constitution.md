@@ -1,3 +1,8 @@
+<!-- Sync Impact Report
+Version: 1.0.0 → 2.0.0 (MAJOR: principle VI redefined)
+Modified: VI. Read-Only Operation → VI. Guarded Execution (specs/005-trade-execution)
+Templates: no change needed. Follow-up: CLAUDE.md structure line ("read-only") updated.
+-->
 # Indie Constitution
 
 ## Core Principles
@@ -43,13 +48,20 @@ addresses, fee tiers) and tokens (address and decimals per chain) MUST be config
 
 Rationale: the project is multichain by design; per-chain code paths do not scale.
 
-### VI. Read-Only Operation
-In the current phase the system MUST only read public data.
-- No private keys, seed phrases or wallet credentials anywhere in code, config or the repository.
-- No transaction signing or sending.
+### VI. Guarded Execution
+Reading public data is the default; transactions are allowed only under these rules.
+- Signing happens only in `watch` with `execution.mode = "live"`. Every other command and mode never signs.
+- Exactly one wallet key, from env `WALLET_PRIVATE_KEY` (or the gitignored `.env`). Never in code, config,
+  the repository, logs, messages, error text or files written by the program.
+- Token approvals only to the router / bridge addresses pinned in config, for the exact amount of the step;
+  never unlimited; left at 0 after a failed or abandoned step.
+- Every swap carries `amountOutMinimum` and a deadline; every transaction is simulated before it is signed.
+- Hard limits (max size per trade, daily loss) are enforced in code, and every transaction is reported to the
+  operator.
 - RPC URLs that embed API keys MUST come from environment variables, never committed files.
 
-Rationale: a price monitor has no need for funds access; excluding it removes a whole class of risk.
+Rationale: execution is the point of the research (specs/005), but a bug must not be able to drain the
+wallet or grant lasting access to it.
 
 ## Technology & Tooling Constraints
 
@@ -77,4 +89,4 @@ guidance for agents and MUST stay consistent with it.
 - Every plan (`/speckit-plan`) MUST include a constitution check; any violation MUST be justified
   in the plan's complexity tracking or the design changed.
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-16 | **Last Amended**: 2026-12-16
+**Version**: 2.0.0 | **Ratified**: 2026-12-16 | **Last Amended**: 2026-12-22

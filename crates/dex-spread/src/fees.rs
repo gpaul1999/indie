@@ -1,10 +1,12 @@
 //! Execution costs for the `watch` profit estimate (specs/004): gas per swap at the chain's live gas
 //! price plus the L2 data fee (research R3–R4), and LI.FI bridge quotes for the exact token and amount
-//! (research R5). Read-only: `eth_call`s and an HTTP GET quote; nothing is signed or sent.
+//! (research R5); for specs/005 execution, LI.FI quotes with a ready transaction and transfer status.
+//! Nothing here signs or sends: `wallet.rs` does.
 
 use alloy::consensus::{SignableTransaction, TxEip1559};
 use alloy::primitives::{
-    Address, Bytes, TxKind, U256, U512, address, aliases::U24, keccak256, ruint::UintTryFrom,
+    Address, Bytes, TxHash, TxKind, U256, U512, address, aliases::U24, keccak256,
+    ruint::UintTryFrom,
 };
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::sol_types::SolCall;
@@ -37,8 +39,22 @@ pub fn swap_gas_usd(
     native_usd: UsdPrice,
     native_decimals: u8,
 ) -> Option<UsdPrice> {
-    let wei = U512::from(pool_gas.checked_add(SWAP_OVERHEAD_GAS)?) * U512::from(ctx.gas_price_wei)
-        + U512::from(ctx.l1_fee_wei);
+    tx_gas_usd(
+        pool_gas.checked_add(SWAP_OVERHEAD_GAS)?,
+        ctx,
+        native_usd,
+        native_decimals,
+    )
+}
+
+/// USD cost of one transaction of `gas` units: `gas × gas price + L2 data fee`, rounded down.
+pub fn tx_gas_usd(
+    gas: u64,
+    ctx: &GasContext,
+    native_usd: UsdPrice,
+    native_decimals: u8,
+) -> Option<UsdPrice> {
+    let wei = U512::from(gas) * U512::from(ctx.gas_price_wei) + U512::from(ctx.l1_fee_wei);
     let usd = wei * U512::from(native_usd) / U512::from(10u8).pow(U512::from(native_decimals));
     UsdPrice::uint_try_from(usd).ok()
 }
@@ -144,15 +160,58 @@ impl Lifi {
         to: (u64, Address),
         amount: U256,
     ) -> Result<BridgeQuote> {
-        let url = format!(
-            "{}/quote?fromChain={}&toChain={}&fromToken={}&toToken={}&fromAmount={amount}\
-             &fromAddress={QUOTE_FROM_ADDRESS}&order=CHEAPEST",
-            self.base_url.trim_end_matches('/'),
-            from.0,
-            to.0,
-            from.1,
-            to.1,
-        );
+        let body = self
+            .get(&format!(
+                "/quote?fromChain={}&toChain={}&fromToken={}&toToken={}&fromAmount={amount}\
+                 &fromAddress={QUOTE_FROM_ADDRESS}&order=CHEAPEST",
+                from.0, to.0, from.1, to.1,
+            ))
+            .await?;
+        parse_bridge_quote(&body)
+    }
+
+    /// Quote with a ready transaction for `wallet` (sender and receiver), at most `slippage_bps` below
+    /// `toAmount` (specs/005 FR-506). The transaction is checked against the LI.FI Diamond.
+    pub async fn quote_tx(
+        &self,
+        from: (u64, Address),
+        to: (u64, Address),
+        amount: U256,
+        wallet: Address,
+        slippage_bps: u32,
+    ) -> Result<BridgeTx> {
+        let body = self
+            .get(&format!(
+                "/quote?fromChain={}&toChain={}&fromToken={}&toToken={}&fromAmount={amount}\
+                 &fromAddress={wallet}&toAddress={wallet}&slippage={}&order=CHEAPEST",
+                from.0,
+                to.0,
+                from.1,
+                to.1,
+                slippage_param(slippage_bps),
+            ))
+            .await?;
+        parse_bridge_tx(&body, from.0)
+    }
+
+    /// Where the bridge transfer `tx_hash` (sent on `from_chain`) stands.
+    pub async fn status(
+        &self,
+        tx_hash: TxHash,
+        from_chain: u64,
+        to_chain: u64,
+    ) -> Result<BridgeStatus> {
+        let body = self
+            .get(&format!(
+                "/status?txHash={tx_hash}&fromChain={from_chain}&toChain={to_chain}"
+            ))
+            .await?;
+        Ok(parse_status(&body))
+    }
+
+    /// GET `path_query` from the API as JSON; errors name the status and LI.FI's message, never the key.
+    async fn get(&self, path_query: &str) -> Result<serde_json::Value> {
+        let url = format!("{}{path_query}", self.base_url.trim_end_matches('/'));
         let mut request = self.client.get(&url);
         if let Some(key) = &self.api_key {
             request = request.header("x-lifi-api-key", key);
@@ -172,8 +231,119 @@ impl Lifi {
             let message = body["message"].as_str().unwrap_or("no message");
             bail!("li.quest: HTTP {status}: {message}");
         }
-        parse_bridge_quote(&body)
+        Ok(body)
     }
+}
+
+/// LI.FI's contract on every supported chain (specs/005 research R2); the only bridge spender allowed.
+pub const LIFI_DIAMOND: Address = address!("0x1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE");
+
+/// A bridge quote with the transaction that executes it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BridgeTx {
+    pub quote: BridgeQuote,
+    pub to: Address,
+    pub data: Bytes,
+    /// Native coin sent with the transaction (bridge fees paid in native), wei.
+    pub value: U256,
+}
+
+/// Read and check a `/quote` response with `transactionRequest`: the transaction and the token approval must
+/// both target the LI.FI Diamond, on `chain_id`.
+pub fn parse_bridge_tx(body: &serde_json::Value, chain_id: u64) -> Result<BridgeTx> {
+    let quote = parse_bridge_quote(body)?;
+    let tx = body
+        .get("transactionRequest")
+        .ok_or_else(|| anyhow!("li.quest: no transactionRequest"))?;
+    let address_at = |v: &serde_json::Value, what: &str| {
+        v.as_str()
+            .and_then(|a| a.parse::<Address>().ok())
+            .ok_or_else(|| anyhow!("li.quest: bad {what}"))
+    };
+    let to = address_at(&tx["to"], "transactionRequest.to")?;
+    if to != LIFI_DIAMOND {
+        bail!("li.quest: transaction target {to} is not the LI.FI Diamond");
+    }
+    let approval = address_at(&body["estimate"]["approvalAddress"], "approvalAddress")?;
+    if approval != LIFI_DIAMOND {
+        bail!("li.quest: approval address {approval} is not the LI.FI Diamond");
+    }
+    if tx["chainId"].as_u64() != Some(chain_id) {
+        bail!(
+            "li.quest: transaction is for chain {}, not {chain_id}",
+            tx["chainId"]
+        );
+    }
+    let data = tx["data"]
+        .as_str()
+        .and_then(|d| d.parse::<Bytes>().ok())
+        .ok_or_else(|| anyhow!("li.quest: bad transactionRequest.data"))?;
+    let value = match tx["value"].as_str() {
+        None => U256::ZERO,
+        Some(v) => v
+            .parse::<U256>()
+            .map_err(|_| anyhow!("li.quest: bad transactionRequest.value"))?,
+    };
+    Ok(BridgeTx {
+        quote,
+        to,
+        data,
+        value,
+    })
+}
+
+/// A bridge transfer's state per LI.FI `/status` (research R2).
+#[derive(Debug, Clone, PartialEq)]
+pub enum BridgeStatus {
+    /// Not found yet, or in progress.
+    Pending,
+    /// Delivered: `amount` of `token` on the destination chain.
+    Done {
+        amount: U256,
+        token: Address,
+    },
+    /// Delivered, but another token than requested (bridge low on liquidity).
+    Partial {
+        amount: U256,
+        token: Address,
+    },
+    /// Not delivered; the funds were returned on the source chain.
+    Refunded,
+    Failed(String),
+}
+
+pub fn parse_status(body: &serde_json::Value) -> BridgeStatus {
+    let received = || {
+        let amount = body["receiving"]["amount"]
+            .as_str()
+            .and_then(|a| U256::from_str_radix(a, 10).ok())?;
+        let token = body["receiving"]["token"]["address"]
+            .as_str()
+            .and_then(|t| t.parse::<Address>().ok())?;
+        Some((amount, token))
+    };
+    match (body["status"].as_str(), body["substatus"].as_str()) {
+        (Some("DONE"), Some("REFUNDED")) => BridgeStatus::Refunded,
+        (Some("DONE"), sub) => match received() {
+            Some((amount, token)) if sub == Some("PARTIAL") => {
+                BridgeStatus::Partial { amount, token }
+            }
+            Some((amount, token)) => BridgeStatus::Done { amount, token },
+            None => BridgeStatus::Pending,
+        },
+        (Some("FAILED"), _) => BridgeStatus::Failed(
+            body["substatusMessage"]
+                .as_str()
+                .unwrap_or("bridge failed")
+                .to_string(),
+        ),
+        _ => BridgeStatus::Pending,
+    }
+}
+
+/// Basis points as the decimal fraction LI.FI's `slippage` parameter takes (50 → `0.0050`).
+pub fn slippage_param(bps: u32) -> String {
+    format!("{}.{:04}", bps / 10_000, bps % 10_000)
 }
 
 /// Read a LI.FI `/quote` response (research R5). A cost without a parseable `amountUSD` is an error, so
@@ -319,6 +489,8 @@ mod tests {
         };
         assert_eq!(swap_gas_usd(115_000, &l1, usd(3_000), 18), Some(usd(27)));
         assert_eq!(swap_gas_usd(u64::MAX, &l1, usd(3_000), 18), None);
+        // An approval (60,000 gas) on the same chain: 0.003 ETH + 0.001 ETH L2 fee = 12 USD.
+        assert_eq!(tx_gas_usd(60_000, &ctx, usd(3_000), 18), Some(usd(12)));
     }
 
     #[test]
@@ -371,6 +543,141 @@ mod tests {
         }
         assert!(reqs[0].to_lowercase().contains("x-lifi-api-key: key123"));
         assert!(!reqs[1].to_lowercase().contains("x-lifi-api-key"));
+    }
+
+    fn tx_body() -> serde_json::Value {
+        let mut b = lifi_body();
+        b["estimate"]["approvalAddress"] = LIFI_DIAMOND.to_string().into();
+        b["transactionRequest"] = serde_json::json!({
+            "to": LIFI_DIAMOND.to_string(),
+            "data": "0xdeadbeef",
+            "value": "0x0de0b6b3a7640000",
+            "chainId": 8453,
+            "gasLimit": "0x061a80"
+        });
+        b
+    }
+
+    #[test]
+    fn bridge_tx_is_read_and_pinned_to_the_diamond() {
+        let t = parse_bridge_tx(&tx_body(), 8453).unwrap();
+        assert_eq!(t.to, LIFI_DIAMOND);
+        assert_eq!(t.data, Bytes::from(vec![0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(t.value, U256::from(10u64).pow(U256::from(18u8)));
+        assert_eq!(t.quote.to_amount, U256::from(998u64) * usd(1));
+        let wrong = |path: &[&str], v: serde_json::Value| {
+            let mut b = tx_body();
+            let mut x = &mut b;
+            for k in &path[..path.len() - 1] {
+                x = &mut x[*k];
+            }
+            x[path[path.len() - 1]] = v;
+            parse_bridge_tx(&b, 8453).unwrap_err().to_string()
+        };
+        let other = Address::with_last_byte(7).to_string();
+        assert!(
+            wrong(&["transactionRequest", "to"], other.clone().into())
+                .contains("not the LI.FI Diamond")
+        );
+        assert!(wrong(&["estimate", "approvalAddress"], other.into()).contains("approval"));
+        assert!(wrong(&["transactionRequest", "chainId"], 1.into()).contains("chain"));
+        assert!(wrong(&["transactionRequest", "data"], "zz".into()).contains("data"));
+        assert!(
+            parse_bridge_tx(&lifi_body(), 8453).is_err(),
+            "no transactionRequest"
+        );
+    }
+
+    #[test]
+    fn bridge_status_is_classified() {
+        let token = Address::with_last_byte(9);
+        let done = |sub: &str| {
+            serde_json::json!({
+                "status": "DONE", "substatus": sub,
+                "receiving": { "amount": "12345", "token": { "address": token.to_string() } }
+            })
+        };
+        assert_eq!(
+            parse_status(&done("COMPLETED")),
+            BridgeStatus::Done {
+                amount: U256::from(12_345u64),
+                token
+            }
+        );
+        assert_eq!(
+            parse_status(&done("PARTIAL")),
+            BridgeStatus::Partial {
+                amount: U256::from(12_345u64),
+                token
+            }
+        );
+        assert_eq!(parse_status(&done("REFUNDED")), BridgeStatus::Refunded);
+        for pending in ["NOT_FOUND", "INVALID", "PENDING"] {
+            assert_eq!(
+                parse_status(&serde_json::json!({ "status": pending })),
+                BridgeStatus::Pending
+            );
+        }
+        assert_eq!(
+            parse_status(
+                &serde_json::json!({ "status": "FAILED", "substatusMessage": "slippage" })
+            ),
+            BridgeStatus::Failed("slippage".into())
+        );
+        // DONE without a readable amount is not trusted as delivered.
+        assert_eq!(
+            parse_status(&serde_json::json!({ "status": "DONE", "substatus": "COMPLETED" })),
+            BridgeStatus::Pending
+        );
+    }
+
+    #[test]
+    fn slippage_is_a_decimal_fraction() {
+        assert_eq!(slippage_param(50), "0.0050");
+        assert_eq!(slippage_param(1), "0.0001");
+        assert_eq!(slippage_param(10_000), "1.0000");
+    }
+
+    #[tokio::test]
+    async fn lifi_tx_quote_and_status_queries() {
+        let body: &'static str = Box::leak(tx_body().to_string().into_boxed_str());
+        let status = r#"{"status":"PENDING"}"#;
+        let (base, server) = mock(vec![(200, body), (200, status)]).await;
+        let l = lifi(base, None);
+        let wallet = Address::with_last_byte(0xaa);
+        let t = l
+            .quote_tx(
+                (8453, Address::with_last_byte(1)),
+                (1, Address::with_last_byte(2)),
+                U256::from(5u8),
+                wallet,
+                40,
+            )
+            .await
+            .unwrap();
+        assert_eq!(t.to, LIFI_DIAMOND);
+        let hash = alloy::primitives::TxHash::with_last_byte(3);
+        assert_eq!(
+            l.status(hash, 8453, 1).await.unwrap(),
+            BridgeStatus::Pending
+        );
+        let reqs = server.await.unwrap();
+        let first = reqs[0].lines().next().unwrap();
+        for part in [
+            &format!("fromAddress={wallet}"),
+            &format!("toAddress={wallet}"),
+            "slippage=0.0040",
+            "fromAmount=5&",
+        ] {
+            assert!(first.contains(part), "{first} lacks {part}");
+        }
+        let second = reqs[1].lines().next().unwrap();
+        assert!(
+            second.starts_with(&format!(
+                "GET /status?txHash={hash}&fromChain=8453&toChain=1"
+            )),
+            "{second}"
+        );
     }
 
     #[tokio::test]

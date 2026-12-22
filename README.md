@@ -1,7 +1,9 @@
-# indie — read-only DEX price research tools (Rust)
+# indie — DEX price research tools (Rust)
 
-One binary, `dex-spread`, in `crates/dex-spread/`. It only reads on-chain state through public
-JSON-RPC `eth_call`s. It never holds keys, signs anything or sends transactions.
+One binary, `dex-spread`, in `crates/dex-spread/`. It reads on-chain state through public JSON-RPC
+`eth_call`s. The only exception is `watch` with `execution.mode = "live"`: it trades from one wallet whose key
+you provide (see [Automatic trading](#automatic-trading-watch-specs005)). Everything else never signs or sends
+a transaction.
 
 - `dex-spread` (no subcommand): price of a few configured assets on several DEXes and chains, with min/max/spread
   (feature 001, `specs/001-dex-price-spread/`).
@@ -80,7 +82,7 @@ quotes rather than the spot price; a loss, or an estimate that failed (no quote,
 sent, to keep the chat to alerts worth acting on:
 
 - **Swaps, slippage included**: each pool's own QuoterV2 (`quoteExactInputSingle`, the simulation DEX
-  interfaces use for "you receive"), for every size in `settings.trade_sizes_usd` (default 100 → 100,000
+  interfaces use for "you receive"), for every size in `settings.trade_sizes_usd` (default 10 → 1,000
   USD); the reply shows the most profitable size, the amounts in and out and the fill price vs the spot
   price. A size the pool cannot fill (quote hits the price limit) is skipped.
 - **Gas**: the quoter's gas estimate + 65,000 for router/token transfers, at the chain's `eth_gasPrice`;
@@ -124,10 +126,73 @@ environment wins over `.env`.
 - **Secrets**: the bot token, chat id and any RPC URL with an API key come only from environment variables.
   They never appear in logs: RPC URLs in error messages are replaced by `<rpc_url>`.
 - `TELEGRAM_API_URL` (optional) replaces `https://api.telegram.org`, e.g. for a self-hosted Bot API server or tests.
-- `watch` writes no CSV/JSON files; use `scan` for those. Progress and one summary line per cycle go to stderr.
+- `watch` writes no CSV/JSON files (use `scan` for those), except `out_dir/trades.jsonl` when it trades.
+  Progress and one summary line per cycle go to stderr.
 - **Keep it running**: on a Linux server, use the systemd unit in [`deploy/dex-spread-watch.service`](deploy/dex-spread-watch.service)
   (install steps at its top; it restarts on failure and after reboots). On a laptop, run it in `tmux`/`screen`;
   it stops while the laptop sleeps.
+
+## Automatic trading (`watch`, specs/005)
+
+`watch` can execute the alerts whose estimate is **complete** (every cost priced, bridge quoted or not
+needed) and nets at least `execution.min_profit_usd`: buy on the cheaper pool, bridge with LI.FI if the
+chains differ, sell on the dearer pool, from one wallet. Off by default.
+
+**Modes** (`[execution] mode` in the config, re-read every cycle):
+- `off` (default): never trades.
+- `dry_run`: reads balances, re-quotes, runs the transfer probe, then replies "🧪 Dry run: sẽ giao dịch …" with
+  the planned transactions. Nothing is signed. Needs the wallet key too, to read its balances.
+- `live`: sends the transactions.
+
+**Before the first transaction** of each trade, the bot:
+1. reads the wallet: the cheaper pool's quote token, plus native coin above `gas_reserve_usd` if that token is
+   the wrapped native (it wraps what is missing). A stable that is short is not converted, so the trade is
+   skipped.
+2. sizes the trade: min(best size of the estimate, capital, `max_trade_usd` = 1,000).
+3. re-quotes both legs and the bridge at that size.
+4. checks native gas on each chain.
+5. runs a **transfer probe**: one `eth_call` flash-borrows the asset from each pool and sends it back. A
+   transfer tax or a honeypot shows up here and the trade is skipped.
+
+A failed check replies "⏭ Không giao dịch …" with the reason.
+
+**Safety rules**, enforced in code (constitution principle VI):
+- Approvals go only to the venue's `router` in config or the LI.FI Diamond, for the exact amount, never
+  unlimited. A leftover allowance is set back to 0 after the trade.
+- Each swap goes through `multicall(deadline = now + 120 s, [exactInputSingle])` with `amountOutMinimum`.
+  The buy gives up at most half of the profit above `min_profit_usd`. The sell's minimum is computed at sell
+  time so the trade still keeps `min_profit_usd` after everything spent.
+- Each transaction is simulated before it is signed. Ethereum transactions go to Flashbots Protect
+  (`send_rpc_url`) against sandwiches.
+- One trade at a time.
+- After a failed or abandoned trade, the asset is skipped for `cooldown_secs`.
+- Realized losses of `max_daily_loss_usd` within 24 h pause trading.
+
+**Messages**: one reply to the alert per transaction (step, amounts, explorer link), and a final line with the
+realized net (from balance changes, gas and bridge fees included) next to the estimate. Every live trade is
+appended to `out_dir/trades.jsonl`; on restart the daily-loss window is rebuilt from it.
+
+**When a later leg cannot pay** (price moved after the buy, bridge refunded/failed, a revert), the bot asks with
+buttons **Bán ngay** / **Giữ**:
+- No answer within `ask_timeout_secs` (300): it sells back where the token is, accepting at most
+  `sell_back_slippage_bps` below a fresh quote. The timer starts when the question is queued, so keep it well
+  above a few seconds.
+- **Giữ**: the token is left to you.
+
+A bridge that delivers another token than asked (LI.FI `PARTIAL`) is reported and left to you, since the bot
+has no pool data for that token.
+
+**Chat commands** (only from `TELEGRAM_CHAT_ID`):
+- `/pause`, `/resume`: stop and restart trading. `/resume` also restarts the daily-loss count.
+- `/status`: mode, paused or not, wallet address, 24 h loss, open trade.
+
+**The wallet key** (`WALLET_PRIVATE_KEY`, plaintext in `.env` or the systemd env file) controls the wallet:
+- Use a **dedicated wallet** holding only the trading capital and a little native coin on each chain for gas.
+- Restrict the file: `chmod 600`, owned by root. systemd reads `EnvironmentFile=` as root before starting the
+  service under its own unprivileged user.
+- The key is read once and never logged, sent or written; `/status` shows only the address. Anyone with root on
+  the server still controls the wallet.
+- Start with `dry_run` for a day, then `live` with a small `max_trade_usd` (e.g. 20).
 
 ## Development
 

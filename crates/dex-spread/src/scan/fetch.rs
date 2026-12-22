@@ -215,9 +215,11 @@ async fn read_pools(
 }
 
 /// Run `calls` through Multicall3 `aggregate3` at `block` (or the provider's own "latest" when
-/// `None`), `batch_size` calls per request, at most `IN_FLIGHT` requests at a time and
-/// `request_gap_ms` apart, each bounded by the timeout and retried once after 1 s. Per-call failures
-/// (revert, undecodable return) come back as `None`; a request that fails twice fails the whole call.
+/// `None`), `batch_size` calls per request, at most `IN_FLIGHT` requests at a time, each request
+/// waiting `request_gap_ms` before it starts (so each of the `IN_FLIGHT` slots pauses between
+/// requests; the first `IN_FLIGHT` still start together), each bounded by the timeout and retried
+/// once after 1 s. Per-call failures (revert, undecodable return) come back as `None`; a request that
+/// fails twice fails the whole call.
 pub(crate) async fn multicall<D: SolCall + 'static>(
     provider: &DynProvider,
     calls: Vec<(Address, Bytes)>,

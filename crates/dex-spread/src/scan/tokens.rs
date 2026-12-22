@@ -277,6 +277,8 @@ mod tests {
                 decimals: 6,
             }],
             l1_fee: None,
+            send_rpc_url: None,
+            explorer: None,
         }
     }
 

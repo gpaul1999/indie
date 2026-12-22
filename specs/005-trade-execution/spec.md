@@ -61,8 +61,9 @@ on-chain step is reported on Telegram. The profit floor is enforced on-chain thr
   simulated (`eth_estimateGas`) before it is signed; a failed simulation aborts that step.
 - **FR-506**: Cross-chain: LI.FI `/quote` with the wallet as `fromAddress`/`toAddress` and the exact amount
   bought; its `transactionRequest.to` must be the LI.FI Diamond on that chain and `chainId` the source chain;
-  `/status` is polled until `DONE`/`FAILED`. `PARTIAL` (another token arrived) and `REFUNDED` go to the ask
-  flow (FR-508).
+  `/status` is polled until `DONE`/`FAILED`. `REFUNDED` and `FAILED` go to the ask flow (FR-508) on the
+  source chain. `PARTIAL` (another token arrived) is reported and left to the operator: the bot has no pool data
+  to sell that token (decided during implementation, 2026-12-22).
 - **FR-507**: Every transaction gets a Telegram message, as a reply to the deviation alert: step, amounts,
   tx hash with explorer link; failures with the reason. The last message gives the realized net profit from
   balance changes (gas and L2 fees included) next to the estimate.
@@ -98,3 +99,9 @@ See [tasks.md](./tasks.md).
 ## Validation log
 | Date | Scenario | Result |
 |---|---|---|
+| 2026-12-22 | Anvil e2e, same-chain live (Ethereum Uniswap UNI/WETH 6.00 → PancakeSwap UNI/USDC 6.12): wrap, approve, buy, approve, sell | Pass: realized +9.35 USD (est. +8.42) = independent recomputation; allowances 0; 5 tx, 5 messages, all replies to the alert |
+| 2026-12-22 | Anvil e2e, cross-chain live (Base Uniswap 5.94 → mock LI.FI bridge → Ethereum PancakeSwap 6.12) | Pass: 7 tx / 7 messages, realized +10.66 USD (est. +9.13) = recomputation; allowances 0 incl. the Diamond |
+| 2026-12-22 | Anvil e2e, price moves after the buy (router trap drops the sell pool to 5.90) | Pass: ask with buttons; no answer → sold back after `ask_timeout_secs` (-26.82 USD, `sold_back`); "Giữ" → token held (`held`); "Bán ngay" → sold back; a stranger chat's press and `/pause` ignored |
+| 2026-12-22 | Anvil e2e, 1 % transfer-tax token / honeypot token | Pass: both skipped by the transfer probe before any transaction |
+| 2026-12-22 | Anvil e2e, dry_run + `/status` | Pass: one "🧪 Dry run" plan message, no transaction; `/status` shows mode, address, loss |
+| 2026-12-22 | All e2e outputs (stdout, stderr, Telegram, LI.FI log, journal) | Pass: wallet key, bot token and RPC API keys absent |

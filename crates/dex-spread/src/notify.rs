@@ -159,12 +159,12 @@ pub fn format_estimate(d: &Deviation, e: &Estimate) -> String {
 }
 
 /// Token base units → human amount (same style as prices).
-fn amount(value: U256, decimals: u8) -> String {
+pub(crate) fn amount(value: U256, decimals: u8) -> String {
     format_usd_adaptive(rescale(value, decimals, USD_DECIMALS))
 }
 
 /// USD ×10^18 → cents; a nonzero amount under a cent shows as `<0.01`.
-fn money(usd: UsdPrice) -> String {
+pub(crate) fn money(usd: UsdPrice) -> String {
     if !usd.is_zero() && usd < U256::from(5u64) * U256::from(10u64).pow(U256::from(15u8)) {
         return "<0.01".into();
     }
@@ -177,7 +177,7 @@ fn signed_pct(bp100: I256) -> String {
     format!("{sign}{}", format_spread(Some(bp100.unsigned_abs())))
 }
 
-fn duration(secs: u64) -> String {
+pub(crate) fn duration(secs: u64) -> String {
     if secs < 60 {
         format!("{secs} giây")
     } else {
@@ -209,25 +209,127 @@ const DEFAULT_RETRY_AFTER_SECS: u64 = 5;
 
 pub struct Telegram {
     client: Client,
-    /// `<base>/bot<token>/sendMessage` — contains the token, never print it.
-    url: String,
+    /// `<base>/bot<token>` — contains the token, never print it.
+    api: String,
     chat_id: String,
+}
+
+/// What the user did in the chat (specs/005 FR-508, FR-510).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Update {
+    /// An inline button was pressed: its `callback_data`, and the id to acknowledge it with.
+    Button { callback_id: String, data: String },
+    /// A text message starting with `/`, e.g. `/pause` (bot-name suffix removed).
+    Command(String),
+}
+
+/// Updates from the configured chat only; anything else is ignored. Returns the offset for the next
+/// `getUpdates` (last `update_id` + 1, or `offset` when there was none).
+pub fn parse_updates(body: &serde_json::Value, chat_id: &str, offset: i64) -> (i64, Vec<Update>) {
+    // Numeric chat id; a `@channel` name never matches, so nothing from it is acted on.
+    let want = chat_id.trim().parse::<i64>().ok();
+    let mut next = offset;
+    let mut out = Vec::new();
+    for u in body["result"].as_array().into_iter().flatten() {
+        if let Some(id) = u["update_id"].as_i64() {
+            next = next.max(id + 1);
+        }
+        let from_chat =
+            |chat: &serde_json::Value| chat["id"].as_i64().is_some_and(|id| Some(id) == want);
+        if let Some(q) = u.get("callback_query") {
+            if from_chat(&q["message"]["chat"])
+                && let (Some(id), Some(data)) = (q["id"].as_str(), q["data"].as_str())
+            {
+                out.push(Update::Button {
+                    callback_id: id.to_string(),
+                    data: data.to_string(),
+                });
+            }
+        } else if let Some(m) = u.get("message")
+            && from_chat(&m["chat"])
+            && let Some(text) = m["text"].as_str()
+            && text.starts_with('/')
+        {
+            let command = text.split_whitespace().next().unwrap_or("");
+            let command = command.split('@').next().unwrap_or("");
+            out.push(Update::Command(command.to_string()));
+        }
+    }
+    (next, out)
 }
 
 impl Telegram {
     pub fn new(client: Client, base_url: &str, token: &str, chat_id: &str) -> Self {
         Self {
             client,
-            url: format!("{base_url}/bot{token}/sendMessage"),
+            api: format!("{base_url}/bot{token}"),
             chat_id: chat_id.to_string(),
         }
+    }
+
+    /// Wait up to `timeout_secs` for updates after `offset` (long polling); returns the next offset and
+    /// the updates from the configured chat.
+    pub async fn updates(&self, offset: i64, timeout_secs: u64) -> Result<(i64, Vec<Update>)> {
+        let body = self
+            .call(
+                "getUpdates",
+                serde_json::json!({
+                    "offset": offset,
+                    "timeout": timeout_secs,
+                    "allowed_updates": ["message", "callback_query"],
+                }),
+            )
+            .await?;
+        Ok(parse_updates(&body, &self.chat_id, offset))
+    }
+
+    /// Acknowledge a button press (stops the button's spinner in the app).
+    pub async fn answer_button(&self, callback_id: &str) -> Result<()> {
+        self.call(
+            "answerCallbackQuery",
+            serde_json::json!({ "callback_query_id": callback_id }),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// POST one Bot API method; errors carry Telegram's description, never the token.
+    async fn call(&self, method: &str, body: serde_json::Value) -> Result<serde_json::Value> {
+        let response = self
+            .client
+            .post(format!("{}/{method}", self.api))
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .map_err(|e| anyhow!("telegram: {}", e.without_url()))?;
+        let status = response.status();
+        let reply: serde_json::Value = response
+            .text()
+            .await
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        if !status.is_success() {
+            bail!(
+                "telegram: HTTP {status}: {}",
+                reply["description"].as_str().unwrap_or("no description")
+            );
+        }
+        Ok(reply)
     }
 
     /// Send `text`, optionally as a reply to `reply_to_message_id`; on HTTP 429 wait `retry_after`
     /// and try again, at most 3 attempts. Returns the sent message's id (so a later message can
     /// reply to it). `allow_sending_without_reply` sends it as a normal message instead of failing
     /// outright if the replied-to message is gone (deleted, or too old for Telegram to find).
-    pub async fn send(&self, text: &str, reply_to_message_id: Option<i64>) -> Result<i64> {
+    /// `buttons` (label, callback data) become one row of inline buttons.
+    pub async fn send(
+        &self,
+        text: &str,
+        reply_to_message_id: Option<i64>,
+        buttons: &[(String, String)],
+    ) -> Result<i64> {
         let mut json = serde_json::json!({
             "chat_id": self.chat_id,
             "text": text,
@@ -237,12 +339,20 @@ impl Telegram {
             json["reply_to_message_id"] = id.into();
             json["allow_sending_without_reply"] = true.into();
         }
+        if !buttons.is_empty() {
+            let row: Vec<_> = buttons
+                .iter()
+                .map(|(text, data)| serde_json::json!({ "text": text, "callback_data": data }))
+                .collect();
+            json["reply_markup"] = serde_json::json!({ "inline_keyboard": [row] });
+        }
+        let url = format!("{}/sendMessage", self.api);
         let body = json.to_string();
         for attempt in 1..=3 {
             // `without_url()`: reqwest errors otherwise include the URL, which holds the token.
             let response = self
                 .client
-                .post(&self.url)
+                .post(&url)
                 .header(CONTENT_TYPE, "application/json")
                 .body(body.clone())
                 .send()
@@ -285,6 +395,8 @@ pub struct Outgoing {
     pub text: String,
     pub reply_key: Option<String>,
     pub reply_to_key: Option<String>,
+    /// Inline buttons (label, callback data); empty for a plain message.
+    pub buttons: Vec<(String, String)>,
 }
 
 /// Send queued messages `gap` apart until the channel closes. A deviation message from a cycle older than
@@ -312,14 +424,14 @@ pub async fn run_sender(
                 "⚠ dex-spread: bỏ qua {dropped} tin của vòng quét trước vì gửi không kịp (Telegram ~1 tin/giây). \
                  Vòng mới gửi lại các cặp còn lệch; tăng min_spread_bps hoặc min_tvl_usd để bớt tin."
             );
-            send_logged(&telegram, &notice, None, gap).await;
+            send_logged(&telegram, &notice, None, &[], gap).await;
             dropped = 0;
         }
         let reply_to = msg
             .reply_to_key
             .as_deref()
             .and_then(|k| message_ids.get(k).copied());
-        if let Some(id) = send_logged(&telegram, &msg.text, reply_to, gap).await
+        if let Some(id) = send_logged(&telegram, &msg.text, reply_to, &msg.buttons, gap).await
             && let Some(key) = msg.reply_key
         {
             message_ids.insert(key, id);
@@ -333,9 +445,10 @@ async fn send_logged(
     telegram: &Telegram,
     text: &str,
     reply_to: Option<i64>,
+    buttons: &[(String, String)],
     gap: Duration,
 ) -> Option<i64> {
-    let sent = telegram.send(text, reply_to).await;
+    let sent = telegram.send(text, reply_to, buttons).await;
     if let Err(e) = &sent {
         eprintln!("{e:#}");
     }
@@ -560,7 +673,7 @@ mod tests {
     async fn sends_json_to_bot_endpoint() {
         let (base, server) = mock(vec![(200, r#"{"ok":true,"result":{"message_id":1}}"#)]).await;
         let id = Telegram::new(client(), &base, "123:SECRET", "42")
-            .send("hello", None)
+            .send("hello", None, &[])
             .await
             .unwrap();
         assert_eq!(id, 1);
@@ -577,7 +690,7 @@ mod tests {
     async fn send_includes_reply_to_message_id_when_set() {
         let (base, server) = mock(vec![(200, r#"{"ok":true,"result":{"message_id":2}}"#)]).await;
         let id = Telegram::new(client(), &base, "t", "1")
-            .send("x", Some(7))
+            .send("x", Some(7), &[])
             .await
             .unwrap();
         assert_eq!(id, 2);
@@ -597,7 +710,7 @@ mod tests {
         .await;
         let started = std::time::Instant::now();
         Telegram::new(client(), &base, "t", "1")
-            .send("x", None)
+            .send("x", None, &[])
             .await
             .unwrap();
         assert!(started.elapsed() >= Duration::from_secs(1));
@@ -612,7 +725,7 @@ mod tests {
         )])
         .await;
         let err = Telegram::new(client(), &base, "123:SECRET", "1")
-            .send("x", None)
+            .send("x", None, &[])
             .await
             .unwrap_err();
         let text = format!("{err:#}");
@@ -620,7 +733,7 @@ mod tests {
         assert!(!text.contains("SECRET"), "{text}");
         // Connection failure: reqwest errors carry the URL unless stripped.
         let err = Telegram::new(client(), "http://127.0.0.1:9", "123:SECRET", "1")
-            .send("x", None)
+            .send("x", None, &[])
             .await
             .unwrap_err();
         assert!(!format!("{err:#}").contains("SECRET"), "{err:#}");
@@ -636,6 +749,7 @@ mod tests {
             text: text.into(),
             reply_key: None,
             reply_to_key: None,
+            buttons: vec![],
         };
         tx.send(msg(Some(0), "old 1")).unwrap();
         tx.send(msg(Some(0), "old 2")).unwrap();
@@ -679,6 +793,7 @@ mod tests {
             text: "alert".into(),
             reply_key: Some("UNI".into()),
             reply_to_key: None,
+            buttons: vec![],
         })
         .unwrap();
         tx.send(Outgoing {
@@ -686,6 +801,7 @@ mod tests {
             text: "follow-up".into(),
             reply_key: None,
             reply_to_key: Some("UNI".into()),
+            buttons: vec![("Bán ngay".into(), "sell:1".into())],
         })
         .unwrap();
         drop(tx);
@@ -701,7 +817,63 @@ mod tests {
             serde_json::from_str(reqs[i].split("\r\n\r\n").nth(1).unwrap()).unwrap()
         };
         assert!(body(0).get("reply_to_message_id").is_none());
+        assert!(body(0).get("reply_markup").is_none());
         assert_eq!(body(1)["reply_to_message_id"], 55);
+        assert_eq!(
+            body(1)["reply_markup"],
+            serde_json::json!({ "inline_keyboard": [[{ "text": "Bán ngay", "callback_data": "sell:1" }]] })
+        );
+    }
+
+    #[test]
+    fn updates_only_from_the_configured_chat() {
+        let body = serde_json::json!({ "ok": true, "result": [
+            { "update_id": 10, "message": { "chat": { "id": 42 }, "text": "/pause" } },
+            { "update_id": 11, "message": { "chat": { "id": 7 }, "text": "/resume" } },
+            { "update_id": 12, "message": { "chat": { "id": 42 }, "text": "hello" } },
+            { "update_id": 13, "message": { "chat": { "id": 42 }, "text": "/status@dex_bot now" } },
+            { "update_id": 14, "callback_query": { "id": "cb1", "data": "sell:3",
+                "message": { "chat": { "id": 42 } } } },
+            { "update_id": 15, "callback_query": { "id": "cb2", "data": "hold:3",
+                "message": { "chat": { "id": 7 } } } }
+        ]});
+        let (next, ups) = parse_updates(&body, "42", 5);
+        assert_eq!(next, 16);
+        assert_eq!(
+            ups,
+            [
+                Update::Command("/pause".into()),
+                Update::Command("/status".into()),
+                Update::Button {
+                    callback_id: "cb1".into(),
+                    data: "sell:3".into()
+                },
+            ]
+        );
+        let (next, ups) = parse_updates(&serde_json::json!({ "ok": true, "result": [] }), "42", 5);
+        assert_eq!((next, ups.len()), (5, 0));
+    }
+
+    #[tokio::test]
+    async fn get_updates_long_polls_the_bot_endpoint() {
+        let (base, server) = mock(vec![(
+            200,
+            r#"{"ok":true,"result":[{"update_id":3,"message":{"chat":{"id":-100},"text":"/resume"}}]}"#,
+        )])
+        .await;
+        let (next, ups) = Telegram::new(client(), &base, "123:SECRET", "-100")
+            .updates(0, 20)
+            .await
+            .unwrap();
+        assert_eq!((next, ups), (4, vec![Update::Command("/resume".into())]));
+        let req = &server.await.unwrap()[0];
+        assert!(req.starts_with("POST /bot123:SECRET/getUpdates "), "{req}");
+        let body: serde_json::Value =
+            serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            (body["offset"].clone(), body["timeout"].clone()),
+            (0.into(), 20.into())
+        );
     }
 
     #[test]

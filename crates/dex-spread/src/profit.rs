@@ -81,6 +81,13 @@ impl Estimate {
     pub fn is_profitable(&self) -> bool {
         matches!(&self.result, Ok(t) if t.net_usd > I256::ZERO)
     }
+
+    /// Every cost of the best trade was priced: no unpriced gas, and the bridge (if any) was quoted.
+    /// Only a complete estimate may be executed (specs/005 FR-502).
+    pub fn is_complete(&self) -> bool {
+        matches!(&self.result, Ok(t) if t.notes.is_empty()
+            && matches!(t.bridge, Bridge::NotNeeded | Bridge::Quoted(_)))
+    }
 }
 
 /// Token base units worth `usd` whole USD at `token_usd` (USD ×10^18 per whole token). Rounded down;
@@ -512,6 +519,21 @@ async fn quote_one(
         .flatten())
 }
 
+/// Quote one swap on `v`'s pool through the venue's QuoterV2 at the latest block (specs/005 re-quotes
+/// each leg right before sending it). `None`: the pool cannot take `amount`.
+pub(crate) async fn quote_swap(
+    config: &ScanConfig,
+    v: &VenuePrice,
+    buy: bool,
+    amount: U256,
+) -> Result<Option<Swap>, String> {
+    let (chain, quoter) = side(config, v)?;
+    let rpc = provider(chain)?;
+    quote_one(&rpc, quoter, v, buy, amount, &config.settings)
+        .await
+        .map_err(|e| short_error(&e, chain))
+}
+
 /// First line of an error, RPC URL (may hold an API key) replaced by `<rpc_url>`.
 fn short_error(text: &str, chain: &ScanChain) -> String {
     crate::format::first_line(&crate::scan::redact_url(text, &chain.rpc_url), 120)
@@ -673,6 +695,43 @@ mod tests {
             result: Err("no quote".into()),
         };
         assert!(!est.is_profitable());
+    }
+
+    #[test]
+    fn estimate_is_complete_only_without_unpriced_costs() {
+        let low = side("base", "USDC", 6, usd(1));
+        let high = side("ethereum", "WETH", 18, usd(3_000));
+        let buy = swap(U256::from(1_000u64) * e(6), U256::from(165u64) * e(18));
+        let sell = swap(U256::from(165u64) * e(18), U256::from(34u64) * e(16));
+        let trade = value_trade(1_000, buy, sell, &low, &high, Some(usd(3)), Some(usd(2)));
+        let est = |t: Trade| Estimate {
+            sizes: (1_000, 1_000),
+            result: Ok(t),
+        };
+        assert!(est(trade.clone()).is_complete());
+        let quote = BridgeQuote {
+            to_amount: U256::from(165u64) * e(18),
+            extra_usd: usd(1),
+            tool: "x".into(),
+            duration_secs: 60,
+        };
+        let bridged = with_bridge(trade.clone(), quote, sell, &high);
+        assert!(est(bridged).is_complete());
+        for bridge in [Bridge::NotAsked, Bridge::Failed("no route".into())] {
+            let t = Trade {
+                bridge,
+                ..trade.clone()
+            };
+            assert!(!est(t).is_complete());
+        }
+        let mut t = trade;
+        t.notes.push("gas base: x".into());
+        assert!(!est(t).is_complete());
+        let err = Estimate {
+            sizes: (1_000, 1_000),
+            result: Err("no quote".into()),
+        };
+        assert!(!err.is_complete());
     }
 
     #[test]

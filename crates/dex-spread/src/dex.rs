@@ -26,6 +26,19 @@ sol! {
     #[sol(rpc)]
     interface IERC20 {
         function balanceOf(address account) external view returns (uint256);
+        // specs/005 execution: exact approvals only (Constitution VI).
+        function allowance(address owner, address spender) external view returns (uint256);
+        function approve(address spender, uint256 amount) external returns (bool);
+    }
+
+    // Wrapped native coin (WETH9 and its clones WBNB, WPOL, WAVAX), specs/005 D4.
+    interface IWETH9 {
+        function deposit() external payable;
+    }
+
+    // contracts/TransferProbe.sol, run only through eth_call with a code override (specs/005 research R3).
+    interface ITransferProbe {
+        function probe(address pool, address token, uint256 amount) external returns (uint256 borrowed, uint256 received, uint256 returned);
     }
 
     // Same as Uniswap except feeProtocol is uint32.
@@ -47,7 +60,8 @@ sol! {
         function quoteExactInputSingle(QuoteExactInputSingleParams memory params) external returns (uint256 amountOut, uint160 sqrtPriceX96After, uint32 initializedTicksCrossed, uint256 gasEstimate);
     }
 
-    // Only to build a realistic sample swap transaction for the L2 data fee (research R3); never sent.
+    // Uniswap SwapRouter02 / PancakeSwap SmartRouter (specs/005 research R1). Also used to build the sample
+    // swap transaction for the L2 data fee estimate (specs/004 research R3).
     interface IV3SwapRouter {
         struct ExactInputSingleParams {
             address tokenIn;
@@ -59,6 +73,8 @@ sol! {
             uint160 sqrtPriceLimitX96;
         }
         function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
+        // The deadline lives here, not in the swap struct.
+        function multicall(uint256 deadline, bytes[] calldata data) external payable returns (bytes[] memory results);
     }
 
     // OP-stack predeploy 0x420000000000000000000000000000000000000F (research R3).

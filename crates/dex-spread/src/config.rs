@@ -65,6 +65,9 @@ pub struct Venue {
     /// QuoterV2 of this DEX on this chain (`dex-spread watch` profit estimate, specs/004); optional.
     #[serde(default)]
     pub quoter: Option<Address>,
+    /// IV3SwapRouter (Uniswap SwapRouter02 / PancakeSwap SmartRouter) for `watch` execution, specs/005.
+    #[serde(default)]
+    pub router: Option<Address>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

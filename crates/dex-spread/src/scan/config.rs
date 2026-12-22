@@ -17,6 +17,71 @@ pub struct ScanConfig {
     pub settings: ScanSettings,
     pub chains: BTreeMap<String, ScanChain>,
     pub venues: Vec<Venue>,
+    /// `watch` automatic trading (specs/005); off unless set.
+    #[serde(default)]
+    pub execution: ExecutionSettings,
+}
+
+/// specs/005 spec.md "Defaults chosen" D1–D13.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ExecutionSettings {
+    pub mode: ExecutionMode,
+    /// Largest trade, whole USD.
+    pub max_trade_usd: u64,
+    /// Net profit every trade must keep at the worst accepted prices, whole USD.
+    pub min_profit_usd: u64,
+    /// Native coin (USD worth) never wrapped, kept for gas.
+    pub gas_reserve_usd: u64,
+    /// Realized losses in 24 h at which execution pauses, whole USD.
+    pub max_daily_loss_usd: u64,
+    /// After a failed or abandoned trade, the asset is skipped this long.
+    pub cooldown_secs: u64,
+    /// Ask flow: seconds to wait for "Bán ngay"/"Giữ" before selling back.
+    pub ask_timeout_secs: u64,
+    /// Sell-back accepts at most this many bps below a fresh quote.
+    pub sell_back_slippage_bps: u32,
+    /// Bridge taking longer than this is reported (polling continues).
+    pub bridge_timeout_secs: u64,
+}
+
+impl Default for ExecutionSettings {
+    fn default() -> Self {
+        Self {
+            mode: ExecutionMode::Off,
+            max_trade_usd: 1_000,
+            min_profit_usd: 1,
+            gas_reserve_usd: 10,
+            max_daily_loss_usd: 50,
+            cooldown_secs: 3_600,
+            ask_timeout_secs: 300,
+            sell_back_slippage_bps: 100,
+            bridge_timeout_secs: 1_800,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    /// No execution (the default).
+    #[default]
+    Off,
+    /// Every check runs, the planned transactions are reported, nothing is signed.
+    DryRun,
+    /// Transactions are signed and sent (needs `WALLET_PRIVATE_KEY`).
+    Live,
+}
+
+impl ExecutionMode {
+    /// As written in scan.toml.
+    pub fn name(self) -> &'static str {
+        match self {
+            ExecutionMode::Off => "off",
+            ExecutionMode::DryRun => "dry_run",
+            ExecutionMode::Live => "live",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -55,9 +120,7 @@ impl Default for ScanSettings {
             request_timeout_secs: 20,
             request_gap_ms: 300,
             watch_interval_secs: 600,
-            trade_sizes_usd: vec![
-                100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000,
-            ],
+            trade_sizes_usd: vec![10, 20, 50, 100, 200, 500, 1_000],
         }
     }
 }
@@ -73,6 +136,12 @@ pub struct ScanChain {
     /// How this L2 charges for posting transaction data to L1 (none on an L1). specs/004 research R3.
     #[serde(default)]
     pub l1_fee: Option<L1Fee>,
+    /// Where signed transactions are sent instead of `rpc_url` (e.g. Flashbots Protect), specs/005 D7.
+    #[serde(default)]
+    pub send_rpc_url: Option<String>,
+    /// Block explorer base URL for transaction links, e.g. `https://basescan.org`.
+    #[serde(default)]
+    pub explorer: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -260,7 +329,38 @@ impl ScanConfig {
                 &path("quoter"),
                 "must not be zero",
             )?;
+            check(
+                v.router.is_none_or(|r| !r.is_zero()),
+                &path("router"),
+                "must not be zero",
+            )?;
         }
+        let e = &self.execution;
+        check(
+            e.max_trade_usd >= 1,
+            "execution.max_trade_usd",
+            "must be ≥ 1",
+        )?;
+        check(
+            e.min_profit_usd >= 1,
+            "execution.min_profit_usd",
+            "must be ≥ 1",
+        )?;
+        check(
+            (1..=1000).contains(&e.sell_back_slippage_bps),
+            "execution.sell_back_slippage_bps",
+            "must be between 1 and 1000",
+        )?;
+        check(
+            e.ask_timeout_secs >= 1,
+            "execution.ask_timeout_secs",
+            "must be ≥ 1",
+        )?;
+        check(
+            e.bridge_timeout_secs >= 60,
+            "execution.bridge_timeout_secs",
+            "must be ≥ 60",
+        )?;
         Ok(())
     }
 
@@ -335,10 +435,27 @@ mod tests {
         assert_eq!(c.chains["ethereum"].l1_fee, None);
         assert_eq!(
             c.settings.trade_sizes_usd,
-            [
-                100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000
-            ]
+            [10, 20, 50, 100, 200, 500, 1_000]
         );
+        // specs/005: routers (research R1), Flashbots Protect on Ethereum only, explorers for tx links.
+        assert!(c.venues.iter().all(|v| v.router.is_some()));
+        let uni_base = c
+            .venues
+            .iter()
+            .find(|v| v.chain == "base" && v.kind == DexKind::UniswapV3)
+            .unwrap();
+        assert_eq!(
+            uni_base.router.unwrap().to_string(),
+            "0x2626664c2603336E57B271c5C0b26F421741e481"
+        );
+        assert_eq!(
+            c.chains["ethereum"].send_rpc_url.as_deref(),
+            Some("https://rpc.flashbots.net")
+        );
+        assert_eq!(c.chains["base"].send_rpc_url, None);
+        assert!(c.chains.values().all(|c| c.explorer.is_some()));
+        assert_eq!(c.execution.mode, ExecutionMode::Off);
+        assert_eq!(c.execution.max_trade_usd, 1_000);
     }
 
     #[test]
@@ -347,7 +464,66 @@ mod tests {
         assert_eq!(c.settings.min_tvl_usd, 50_000);
         assert_eq!(c.settings.batch_size, 250);
         assert_eq!(c.settings.watch_interval_secs, 600);
-        assert_eq!(c.settings.trade_sizes_usd.len(), 10);
+        assert_eq!(c.settings.trade_sizes_usd.len(), 7);
+        let e = &c.execution;
+        assert_eq!(e.mode, ExecutionMode::Off);
+        assert_eq!(
+            (
+                e.max_trade_usd,
+                e.min_profit_usd,
+                e.gas_reserve_usd,
+                e.max_daily_loss_usd
+            ),
+            (1_000, 1, 10, 50)
+        );
+        assert_eq!(
+            (e.cooldown_secs, e.ask_timeout_secs, e.bridge_timeout_secs),
+            (3_600, 300, 1_800)
+        );
+        assert_eq!(e.sell_back_slippage_bps, 100);
+    }
+
+    #[test]
+    fn execution_mode_parses() {
+        let c = ScanConfig::from_toml("chains = {}\nvenues = []\n[execution]\nmode = \"live\"")
+            .unwrap();
+        assert_eq!(c.execution.mode, ExecutionMode::Live);
+        let c = ScanConfig::from_toml("chains = {}\nvenues = []\n[execution]\nmode = \"dry_run\"")
+            .unwrap();
+        assert_eq!(c.execution.mode, ExecutionMode::DryRun);
+        assert!(
+            ScanConfig::from_toml("chains = {}\nvenues = []\n[execution]\nmode = \"yolo\"")
+                .is_err()
+        );
+        assert!(
+            ScanConfig::from_toml("chains = {}\nvenues = []\n[execution]\nmax_trade = 1").is_err()
+        );
+    }
+
+    #[test]
+    fn execution_rules() {
+        assert_eq!(
+            err_path(|c| c.execution.max_trade_usd = 0),
+            "execution.max_trade_usd"
+        );
+        assert_eq!(
+            err_path(|c| c.execution.min_profit_usd = 0),
+            "execution.min_profit_usd"
+        );
+        for bad in [0, 1_001] {
+            assert_eq!(
+                err_path(|c| c.execution.sell_back_slippage_bps = bad),
+                "execution.sell_back_slippage_bps"
+            );
+        }
+        assert_eq!(
+            err_path(|c| c.execution.ask_timeout_secs = 0),
+            "execution.ask_timeout_secs"
+        );
+        assert_eq!(
+            err_path(|c| c.execution.bridge_timeout_secs = 59),
+            "execution.bridge_timeout_secs"
+        );
     }
 
     #[test]
@@ -467,6 +643,10 @@ mod tests {
         assert_eq!(
             err_path(|c| c.venues[2].quoter = Some(Address::ZERO)),
             "venues[2].quoter"
+        );
+        assert_eq!(
+            err_path(|c| c.venues[2].router = Some(Address::ZERO)),
+            "venues[2].router"
         );
         // A venue without a quoter is valid: its deviations just get no profit estimate.
         let mut c = ScanConfig::default_config();

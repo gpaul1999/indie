@@ -22,9 +22,9 @@ dex-spread scan [--config <PATH>] [--token-list <PATH>]... [--chains <k1,k2,…>
 
 | # | Asset | Cheaper (chain · DEX · fee) | Pair | Price | More expensive (chain · DEX · fee) | Pair | Price | Type | Spread | TVL cheap | TVL dear |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | ARB | Arbitrum · Uniswap v3 · 0.05% | ARB/USDC | 1.00 | Ethereum · Uniswap v3 · 0.3% | ARB/WETH | 1.01 | cross-chain | 1.20% ⚠ | 2,000,000 | 400,000 |
+| 1 | ARB | Arbitrum · Uniswap v3 · 0.05% | ARB/USDC | 1.00 | Ethereum · Uniswap v3 · 0.3% | ARB/WETH | 1.01 | cross-chain | 1.20% | 2,000,000 | 400,000 |
 
-   (`⚠ suspect` appended to Spread when flagged; prices use ≥ 4 significant decimals below 1 USD.)
+   (Spreads above `suspect_spread_bps` are dropped; prices use ≥ 4 significant decimals below 1 USD.)
 3. Coverage summary: per chain status/block/pools, totals, skipped reasons.
 4. Last line: paths of the CSV and JSON files.
 

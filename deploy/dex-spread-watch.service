@@ -8,9 +8,12 @@
 #       TELEGRAM_BOT_TOKEN=123456:ABC...
 #       TELEGRAM_CHAT_ID=123456789
 #       # optional, e.g. RPC_URL_ETHEREUM=https://...   (URLs with API keys belong here, not in scan.toml)
+#       # optional, automatic trading (specs/005): WALLET_PRIVATE_KEY=0x...  (a dedicated wallet; README)
+#   The env file stays root-only (600): systemd reads it before starting the service as an unprivileged user.
 #   sudo install -m 644 deploy/dex-spread-watch.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now dex-spread-watch
 # Logs: journalctl -u dex-spread-watch -f
+# Trades journal (live mode): /var/lib/dex-spread/scans/trades.jsonl (out_dir "scans" under WorkingDirectory).
 
 [Unit]
 Description=dex-spread watch: DEX price deviations to Telegram
@@ -23,10 +26,21 @@ EnvironmentFile=/etc/dex-spread/env
 Restart=always
 RestartSec=30
 DynamicUser=yes
+StateDirectory=dex-spread
+WorkingDirectory=/var/lib/dex-spread
+UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
 
 [Install]
 WantedBy=multi-user.target

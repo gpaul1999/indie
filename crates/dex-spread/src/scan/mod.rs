@@ -248,6 +248,8 @@ mod tests {
             // sanity cap on implausible prices; the test only cares about relative values.
             stables: vec![token("USDC", 0x60, 24)],
             l1_fee: None,
+            send_rpc_url: None,
+            explorer: None,
         };
         let venues = [Venue {
             name: "Uniswap v3".into(),
@@ -255,6 +257,7 @@ mod tests {
             chain: "ethereum".into(),
             factory: Address::with_last_byte(0xff),
             quoter: None,
+            router: None,
         }];
         let (weth, usdc, uni) = (
             chain.wrapped_native.clone(),
@@ -314,6 +317,8 @@ mod tests {
             // sanity cap on implausible prices; the test only cares about relative values.
             stables: vec![token("USDC", 0x60, 24)],
             l1_fee: None,
+            send_rpc_url: None,
+            explorer: None,
         };
         let venue = |name: &str| Venue {
             name: name.into(),
@@ -321,6 +326,7 @@ mod tests {
             chain: "ethereum".into(),
             factory: Address::with_last_byte(0xff),
             quoter: None,
+            router: None,
         };
         let venues = [venue("Uniswap v3"), venue("PancakeSwap v3")];
         let weth = chain.wrapped_native.clone();

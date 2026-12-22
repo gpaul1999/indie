@@ -1,14 +1,17 @@
 mod config;
 mod dex;
+mod execute;
 mod fees;
 mod format;
 mod notify;
 mod price;
+mod probe;
 mod profit;
 mod scan;
 mod spread;
 #[cfg(test)]
 mod test_http;
+mod wallet;
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -310,7 +313,7 @@ async fn run_watch(args: WatchArgs) -> i32 {
         base_url: env("LIFI_API_URL").unwrap_or_else(|| fees::LIFI_API.to_string()),
         api_key: env("LIFI_API_KEY"),
     };
-    let telegram = notify::Telegram::new(client, &api, &token, &chat_id);
+    let telegram = notify::Telegram::new(client.clone(), &api, &token, &chat_id);
 
     // Messages queue here and go out ≥ 1.1 s apart while the scan keeps running; messages of an
     // older cycle still queued when a new cycle starts are dropped (the new cycle resends them).
@@ -327,9 +330,39 @@ async fn run_watch(args: WatchArgs) -> i32 {
         text,
         reply_key: None,
         reply_to_key: None,
+        buttons: vec![],
     };
 
     let _ = tx.send(always(notify::format_startup(&config)));
+
+    // Automatic trading (specs/005): needs the one wallet key, read once from env (or `.env`) and never
+    // printed. Without it, `execution.mode` other than "off" only produces a notice.
+    let executor = match env("WALLET_PRIVATE_KEY").map(|k| wallet::Wallet::from_key(&k)) {
+        Some(Ok(w)) => {
+            let ex = Arc::new(execute::Executor::new(w, lifi.clone(), tx.clone(), &config));
+            let updates = notify::Telegram::new(client, &api, &token, &chat_id);
+            tokio::spawn(ex.clone().run_updates(updates));
+            let _ = tx.send(always(format!(
+                "🤖 Giao dịch tự động: execution.mode = \"{}\" · ví {}. Lệnh: /status /pause /resume",
+                config.execution.mode.name(),
+                ex.address()
+            )));
+            Some(ex)
+        }
+        Some(Err(e)) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+        None => {
+            if config.execution.mode != scan::config::ExecutionMode::Off {
+                let _ = tx.send(always(
+                    "⚠ execution.mode khác \"off\" nhưng chưa có WALLET_PRIVATE_KEY: không giao dịch."
+                        .into(),
+                ));
+            }
+            None
+        }
+    };
 
     let mut n = 0;
     loop {
@@ -345,15 +378,17 @@ async fn run_watch(args: WatchArgs) -> i32 {
                     text: notify::format_deviation(d),
                     reply_key: Some(notify::reply_key(d)),
                     reply_to_key: None,
+                    buttons: vec![],
                 });
 
                 // Profit estimate (specs/004): live quotes, gas and bridge, so it runs in the
                 // background and never delays the alert above; it replies to that alert.
-                let (estimates, tx, d, native_usd) = (
+                let (estimates, tx, d, native_usd, executor) = (
                     estimates.clone(),
                     tx.clone(),
                     d.clone(),
                     native_by_chain.clone(),
+                    executor.clone(),
                 );
                 tokio::spawn(async move {
                     let estimate = profit::estimate(&estimates, &d, &native_usd).await;
@@ -363,7 +398,13 @@ async fn run_watch(args: WatchArgs) -> i32 {
                             text: notify::format_estimate(&d, &estimate),
                             reply_key: None,
                             reply_to_key: Some(notify::reply_key(&d)),
+                            buttons: vec![],
                         });
+                    }
+                    // Execution (specs/005) acts only on complete estimates; it re-checks everything.
+                    if let Some(ex) = executor {
+                        ex.consider(&estimates.config, &d, &estimate, &native_usd)
+                            .await;
                     }
                 });
             }

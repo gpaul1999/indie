@@ -80,14 +80,14 @@ and each new session starts with full context in under a minute.
 # Project memory
 
 ## Stack
-- **Language: Rust** (stable toolchain, edition 2024), Cargo workspace (`crates/*`). alloy 2.8 (no signers), tokio, clap, comfy-table, csv, serde_json, jiff.
+- **Language: Rust** (stable toolchain, edition 2024), Cargo workspace (`crates/*`). alloy 2.8 (`signer-local` only for 005 execution), tokio, clap, comfy-table, csv, serde_json, jiff.
 - Base rules & skill catalog: https://github.com/gpaul1999/base-project-require-skills (guidelines above are copied from its `CLAUDE.md`).
 
 ## Structure
 - `.claude/skills/` — installed agent skills (committed, so every session has them).
 - `.specify/` — spec-kit templates, scripts and `memory/constitution.md`.
 - `.mcp.json` — project MCP servers (Playwright).
-- `crates/dex-spread/` — the only crate; binary `dex-spread` (read-only, no keys/signing — Constitution VI).
+- `crates/dex-spread/` — the only crate; binary `dex-spread` (read-only except `watch` with `execution.mode = "live"` — Constitution VI, Guarded Execution).
   - `src/{config,dex,price,spread,format}.rs` — feature 001 monitor (`dex-spread` without subcommand, one table then exit); `dex.rs` holds the `sol!` bindings.
   - `src/scan/` — feature 002 scanner (`scan` subcommand): `config` (scan.toml, validation, CLI overrides),
     `tokens` (token lists → assets via union-find on bridgeInfo), `fetch` (Multicall3 discovery + pinned reads, RPC),
@@ -99,6 +99,14 @@ and each new session starts with full context in under a minute.
     optional env `LIFI_API_KEY`, never logged).
   - `src/profit.rs` — feature 004 profit estimate per deviation: QuoterV2 quotes (venue `quoter` in scan.toml)
     for each `settings.trade_sizes_usd`, best net size, bridge + re-quote cross-chain; sent as a Telegram reply.
+  - feature 005 automatic trading (`[execution]` in scan.toml, mode off/dry_run/live):
+    `src/wallet.rs` (the one key from env `WALLET_PRIVATE_KEY`, Debug shows only the address; balances,
+    allowance, `send` = fill/simulate + sign + raw send via `send_rpc_url` or rpc + receipt);
+    `src/probe.rs` + `contracts/TransferProbe.sol` (+ committed `.bin-runtime`, solc 0.8.28): flash-borrow
+    transfer probe via `eth_call` code override; `src/execute/` — `plan.rs` (pure size/minOut/budget/realized-net
+    math), `gate.rs` (pause, cooldown, daily loss from `out_dir/trades.jsonl`), `mod.rs` (Executor: checks, wrap,
+    exact approvals, router `multicall(deadline,[exactInputSingle])`, LI.FI bridge + `/status`, ask flow with
+    Telegram buttons, `/pause` `/resume` `/status`, journal). LI.FI tx quote/status in `fees.rs`.
 - `deploy/dex-spread-watch.service` — systemd unit for `dex-spread watch`.
 - `.env.example` — template for `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`/`RPC_URL_<CHAIN>`; copy to `.env`
   (gitignored) — `watch`/`scan` load it via `dotenvy` before reading env vars.
@@ -113,6 +121,7 @@ and each new session starts with full context in under a minute.
 - 003 telegram-watch: `dex-spread watch` done (loop, per-chain streaming of deviations, config reload per cycle,
   Telegram via env `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`); live run with a real bot pending user (T308).
 - 004 execution-profit: done (T401–T415); live check against real quoters/LI.FI pending user (T416).
+- 005 trade-execution: done (T500–T515, T518), anvil e2e passed; live checks on the VPS pending user (T516–T517).
 
 ## Known issues
 - The cloud container's proxy blocks the public RPC hosts; live runs happen locally or with `RPC_URL_<CHAIN>`.

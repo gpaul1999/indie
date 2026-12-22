@@ -215,6 +215,8 @@ mod tests {
             wrapped_native: token("WETH", 0x50, 18),
             stables: vec![token("USDC", 0x60, 6), token("USDT", 0x40, 18)],
             l1_fee: None,
+            send_rpc_url: None,
+            explorer: None,
         }
     }
 
