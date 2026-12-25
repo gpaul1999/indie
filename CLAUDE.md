@@ -101,12 +101,16 @@ and each new session starts with full context in under a minute.
     for each `settings.trade_sizes_usd`, best net size, bridge + re-quote cross-chain; sent as a Telegram reply.
   - feature 005 automatic trading (`[execution]` in scan.toml, mode off/dry_run/live):
     `src/wallet.rs` (the one key from env `WALLET_PRIVATE_KEY`, Debug shows only the address; balances,
-    allowance, `send` = fill/simulate + sign + raw send via `send_rpc_url` or rpc + receipt);
+    allowance, `send` = fill/simulate + sign + raw send via `send_rpc_url` or rpc + receipt; `watch_only` from
+    env `WALLET_ADDRESS` for `dry_run`);
     `src/probe.rs` + `contracts/TransferProbe.sol` (+ committed `.bin-runtime`, solc 0.8.28): flash-borrow
     transfer probe via `eth_call` code override; `src/execute/` — `plan.rs` (pure size/minOut/budget/realized-net
-    math), `gate.rs` (pause, cooldown, daily loss from `out_dir/trades.jsonl`), `mod.rs` (Executor: checks, wrap,
-    exact approvals, router `multicall(deadline,[exactInputSingle])`, LI.FI bridge + `/status`, ask flow with
-    Telegram buttons, `/pause` `/resume` `/status`, journal). LI.FI tx quote/status in `fees.rs`.
+    math, approval steps, gas needs), `gate.rs` (pause, cooldown, daily loss, `/resume` from `out_dir/trades.jsonl`),
+    `mod.rs` (Executor: gate, `/pause` `/resume` `/status`, notices, journal, `open_trade.json` restart marker),
+    `run.rs` (one trade: checks before it, balances, report), `steps.rs` (wrap, exact approvals, router
+    `multicall(deadline,[exactInputSingle])`, LI.FI bridge + `/status`, ask flow with Telegram buttons, sell-back),
+    `text.rs` (messages). LI.FI tx quote/status in `fees.rs`.
+  - `e2e/` — anvil e2e harness for 005 (mock contracts, seed, mock LI.FI/Telegram, `run.sh`, see its README).
 - `deploy/dex-spread-watch.service` — systemd unit for `dex-spread watch`.
 - `.env.example` — template for `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`/`RPC_URL_<CHAIN>`; copy to `.env`
   (gitignored) — `watch`/`scan` load it via `dotenvy` before reading env vars.

@@ -4,6 +4,7 @@
 use alloy::primitives::{I256, U256, U512, ruint::UintTryFrom};
 
 use crate::price::{UsdPrice, one_usd};
+use crate::scan::deviation::DeviationKind;
 
 /// Most a bridge quote may give up below its `toAmount`, in bps.
 pub const MAX_BRIDGE_SLIPPAGE_BPS: u32 = 300;
@@ -106,11 +107,15 @@ pub struct Change {
 }
 
 /// USD value of all balance changes (gas, L2 fees and bridge fees included, as they leave the native
-/// balance): the realized net of a trade. Each term is truncated toward zero.
+/// balance): the realized net of a trade. Gains round down, losses up: never better than it was.
 pub fn value_of_changes(changes: &[Change]) -> I256 {
     changes.iter().fold(I256::ZERO, |sum, c| {
-        let magnitude =
-            U512::from(c.before.abs_diff(c.after)) * U512::from(c.usd) / pow10(c.decimals);
+        let product = U512::from(c.before.abs_diff(c.after)) * U512::from(c.usd);
+        let magnitude = if c.after >= c.before {
+            product / pow10(c.decimals)
+        } else {
+            product.div_ceil(pow10(c.decimals))
+        };
         let magnitude = I256::try_from(U256::uint_try_from(magnitude).unwrap_or(U256::MAX))
             .unwrap_or(I256::MAX);
         if c.after >= c.before {
@@ -123,6 +128,49 @@ pub fn value_of_changes(changes: &[Change]) -> I256 {
 
 fn pow10(n: u8) -> U512 {
     U512::from(10u8).pow(U512::from(n))
+}
+
+/// Approve transactions (their amounts) that take an allowance from `current` to exactly `wanted`
+/// (FR-504): nothing if it is already there, a reset to 0 before any other non-zero amount.
+pub fn approval_steps(current: U256, wanted: U256) -> Vec<U256> {
+    match (current == wanted, current.is_zero(), wanted.is_zero()) {
+        (true, _, _) => vec![],
+        (false, true, _) => vec![wanted],
+        (false, false, true) => vec![U256::ZERO],
+        (false, false, false) => vec![U256::ZERO, wanted],
+    }
+}
+
+/// USD gas each part of a trade costs, to check the wallet can pay it on each chain (FR-503).
+#[derive(Debug, Clone, Copy)]
+pub struct GasNeeds {
+    pub buy: UsdPrice,
+    pub sell: UsdPrice,
+    /// Approvals and wrapping on the low chain.
+    pub approvals_low: UsdPrice,
+    /// The sell's approval on the high chain (cross-chain only).
+    pub approve_high: UsdPrice,
+    /// The bridge's own cost, paid on the low chain (cross-chain only).
+    pub bridge: UsdPrice,
+}
+
+impl GasNeeds {
+    /// (needed on the low chain, needed on the high chain); same chain: everything on the one chain.
+    pub fn split(&self, kind: DeviationKind) -> (UsdPrice, UsdPrice) {
+        match kind {
+            DeviationKind::SameChain => (self.buy + self.sell + self.approvals_low, U256::ZERO),
+            DeviationKind::CrossChain => (
+                self.buy + self.approvals_low + self.bridge,
+                self.sell + self.approve_high,
+            ),
+        }
+    }
+}
+
+/// What this trade got back of a token: the balance above its start, at most `cap` (what it put in).
+/// Tokens the wallet held before the trade are never counted.
+pub fn gained(start: U256, now: U256, cap: U256) -> U256 {
+    now.saturating_sub(start).min(cap)
 }
 
 #[cfg(test)]
@@ -266,5 +314,55 @@ mod tests {
             value_of_changes(&changes[..1]),
             -I256::try_from(usd(1_000)).unwrap()
         );
+    }
+
+    #[test]
+    fn approval_steps_are_exact_and_reset_first() {
+        let (z, five, nine) = (U256::ZERO, U256::from(5u8), U256::from(9u8));
+        assert_eq!(approval_steps(five, five), Vec::<U256>::new());
+        assert_eq!(approval_steps(z, five), [five]);
+        assert_eq!(approval_steps(nine, five), [z, five]);
+        // Revoking: only the reset.
+        assert_eq!(approval_steps(nine, z), [z]);
+        assert_eq!(approval_steps(z, z), Vec::<U256>::new());
+    }
+
+    #[test]
+    fn gas_needs_cover_every_leg_on_its_chain() {
+        let g = GasNeeds {
+            buy: usd(3),
+            sell: usd(4),
+            approvals_low: usd(2),
+            approve_high: usd(1),
+            bridge: usd(5),
+        };
+        // Same chain: buy, sell and approvals all paid on the one chain.
+        assert_eq!(g.split(DeviationKind::SameChain), (usd(9), U256::ZERO));
+        // Cross-chain: buy + approvals + bridge on the low chain, sell + its approval on the high chain.
+        assert_eq!(g.split(DeviationKind::CrossChain), (usd(10), usd(5)));
+    }
+
+    #[test]
+    fn refund_counts_only_what_came_back_since_the_start() {
+        let (start, bought) = (U256::from(100u8), U256::from(10u8));
+        // The wallet already held 100: bridged away, nothing back yet → nothing to sell back.
+        assert_eq!(gained(start, U256::from(100u8), bought), U256::ZERO);
+        assert_eq!(gained(start, U256::from(107u8), bought), U256::from(7u8));
+        // Never more than this trade bought.
+        assert_eq!(gained(start, U256::from(150u8), bought), bought);
+        assert_eq!(gained(start, U256::from(90u8), bought), U256::ZERO);
+    }
+
+    #[test]
+    fn losses_round_up_gains_round_down() {
+        // 1 base unit of an 18-decimals token at 1×10^-18 USD: worth less than the smallest USD unit.
+        let c = |before: u8, after: u8| Change {
+            before: U256::from(before),
+            after: U256::from(after),
+            decimals: 18,
+            usd: U256::from(1u8),
+        };
+        assert_eq!(value_of_changes(&[c(1, 0)]), I256::MINUS_ONE);
+        assert_eq!(value_of_changes(&[c(0, 1)]), I256::ZERO);
     }
 }

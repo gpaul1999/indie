@@ -34,13 +34,21 @@ pub struct Gate {
 }
 
 impl Gate {
-    /// Rebuild from `trades.jsonl` (FR-510); unreadable lines are skipped. Starts unpaused.
+    /// Rebuild from `trades.jsonl` (FR-510): trades and `/resume` lines; unreadable lines are skipped.
+    /// Starts unpaused.
     pub fn from_journal(text: &str) -> Self {
         let mut gate = Self::default();
         for line in text.lines() {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };
+            if let Some(at) = v["resumed_at"]
+                .as_str()
+                .and_then(|t| t.parse::<Timestamp>().ok())
+            {
+                gate.counted_from = Some(at);
+                continue;
+            }
             let at = v["finished_at"]
                 .as_str()
                 .and_then(|t| t.parse::<Timestamp>().ok());
@@ -99,6 +107,16 @@ impl Gate {
             .fold(U256::ZERO, |sum, (_, net)| sum + net.unsigned_abs())
     }
 
+    /// After a trade: if the 24 h loss has now reached the limit, pause and return it (said once).
+    pub fn daily_loss_hit(&mut self, now: Timestamp, s: &ExecutionSettings) -> Option<UsdPrice> {
+        let loss = self.loss_24h(now);
+        if self.paused || loss < U256::from(s.max_daily_loss_usd) * crate::price::one_usd() {
+            return None;
+        }
+        self.paused = true;
+        Some(loss)
+    }
+
     pub fn pause(&mut self) {
         self.paused = true;
     }
@@ -112,6 +130,11 @@ impl Gate {
     pub fn is_paused(&self) -> bool {
         self.paused
     }
+}
+
+/// The `trades.jsonl` line of a `/resume`, so a restart keeps not counting the earlier losses.
+pub fn resume_line(now: Timestamp) -> String {
+    serde_json::json!({ "resumed_at": now.to_string() }).to_string()
 }
 
 #[cfg(test)]
@@ -205,5 +228,32 @@ mod tests {
             Err(Closed::Cooling(3_570))
         );
         assert_eq!(g.check("ARB", t(30), &settings()), Ok(()));
+    }
+
+    #[test]
+    fn reaching_the_daily_loss_pauses_and_says_so_once() {
+        let mut g = Gate::default();
+        let s = settings();
+        g.record("A", t(0), -usd(30), true);
+        assert_eq!(g.daily_loss_hit(t(1), &s), None);
+        g.record("B", t(2), -usd(25), true);
+        assert_eq!(g.daily_loss_hit(t(3), &s), Some(usd(55).unsigned_abs()));
+        assert!(g.is_paused());
+        assert_eq!(g.daily_loss_hit(t(4), &s), None);
+    }
+
+    #[test]
+    fn resume_survives_a_restart() {
+        let trade = serde_json::json!({ "finished_at": t(0).to_string(), "asset": "UNI",
+            "realized_net_e18": (-usd(60)).to_string(), "outcome": "sold_back" });
+        let text = format!("{trade}\n{}\n", resume_line(t(10)));
+        let g = Gate::from_journal(&text);
+        assert_eq!(g.loss_24h(t(20)), U256::ZERO);
+        assert!(!g.is_paused());
+        // Without the resume line the loss still counts.
+        assert_eq!(
+            Gate::from_journal(&trade.to_string()).loss_24h(t(20)),
+            usd(60).unsigned_abs()
+        );
     }
 }

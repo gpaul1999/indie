@@ -1,0 +1,53 @@
+# Built-in configuration for `dex-spread scan`.
+# Addresses verified in specs/002-multichain-spread-scanner/research.md (R2, R3, R8).
+# Override any chain's endpoint with RPC_URL_<CHAIN KEY>, e.g. RPC_URL_POLYGON.
+
+[settings]
+min_tvl_usd = 50000
+min_spread_bps = 50          # 0.5 %
+suspect_spread_bps = 5000    # 50 %
+top = 30
+out_dir = "OUT_DIR"
+batch_size = 300
+request_timeout_secs = 20
+watch_interval_secs = 3600
+
+[chains.ethereum]
+name = "Ethereum"
+chain_id = 1
+explorer = "https://etherscan.io"
+rpc_url = "http://127.0.0.1:8545/?apikey=SECRET"
+send_rpc_url = "http://127.0.0.1:8545/?apikey=SENDSECRET"
+wrapped_native = { symbol = "WETH", address = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", decimals = 18 }
+stables = [
+  { symbol = "USDC", address = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", decimals = 6 },
+  { symbol = "USDT", address = "0xdAC17F958D2ee523a2206206994597C13D831ec7", decimals = 6 },
+]
+
+[[venues]]
+name = "Uniswap v3"
+kind = "uniswap_v3"
+chain = "ethereum"
+factory = "0x1F98431c8aD98523631AE4a59f267346ea31F984"
+quoter = "0x61fFE014bA17989E743c5F6cB21bF9697530B21e"
+router = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
+
+[[venues]]
+name = "PancakeSwap v3"
+kind = "pancake_v3"
+chain = "ethereum"
+factory = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
+quoter = "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997"
+router = "0x13f4EA83D0bd40E75C8222255bc855a974568Dd4"
+
+
+[execution]
+mode = "MODE"
+max_trade_usd = 1000
+min_profit_usd = 1
+gas_reserve_usd = 10
+max_daily_loss_usd = 50
+cooldown_secs = 3600
+ask_timeout_secs = 15
+sell_back_slippage_bps = 100
+bridge_timeout_secs = 60

@@ -13,7 +13,8 @@ has reviewed spec.md (answers and defaults D1–D13).
 ## Phase 1: Config and wallet
 - [X] T502 Test + `[execution]` settings and validation, `Venue.router`, `ScanChain.send_rpc_url`, ladder 10 → 1000 in `scan/config.rs`; values in `config/scan.toml` (research R1)
 - [X] T503 Test + `wallet.rs`: key from env, redacted Debug/Display, address; signing provider per chain (alloy `signer-local`); `send_rpc_url` for sending
-- [X] T504 Test + balances: ERC-20 `balanceOf` + native, one Multicall3 per chain; capital in USD; gas reserve
+- [X] T504 Test + balances: ERC-20 `balanceOf` + native per chain (one call per token, not one Multicall3:
+  a trade reads at most 6 balances, and the realized net compares reads made after each receipt); capital in USD; gas reserve
 
 ## Phase 2: Safety checks
 - [X] T505 `contracts/TransferProbe.sol` + committed runtime bytecode; test + `probe.rs` decode and pass/fail rule
@@ -36,3 +37,16 @@ has reviewed spec.md (answers and defaults D1–D13).
 - [ ] T516 (pending user) Verify live on the VPS: state-override support of each RPC (R3), Flashbots Protect receipts (R4)
 - [ ] T517 Live V501 (same-chain) / V502 (cross-chain) with `max_trade_usd = 20` after 24 h `dry_run` (pending user)
 - [X] T518 README (setup, key handling, modes, commands), `.env.example` (`WALLET_PRIVATE_KEY`), systemd unit hardening, CLAUDE.md, DEVLOG
+
+## Review fixes (2026-12-25)
+- [X] T519 Money safety: same-chain gas includes the sell; no gas counted as 0; bridge refund/arrival as change
+  since the start; no receipt → halt and pause; `open_trade.json` restart marker; final read retried, unknown
+  net pauses; allowances revoked before the ask flow; `approval_steps` tests
+- [X] T520 Split `execute/mod.rs` into `run.rs` (checks, balances, report), `steps.rs` (transactions), `text.rs`
+  (messages); pure helpers in `plan.rs`; `Approval` type; one `settle` for send/swap
+- [X] T521 `/status` balances per chain (D11); `WALLET_ADDRESS` watch-only for `dry_run` (FR-501); journal
+  deviation prices and spread (FR-509); daily-loss notice right after the trade (D10); `/resume` persisted
+  (FR-510); skip / dry-run notices once per alert per `cooldown_secs` (FR-511); `execution.lifi_diamond` in
+  config (FR-504/506); losses round up in the realized net (Constitution IV)
+- [X] T522 Commit the anvil e2e harness: `crates/dex-spread/e2e/`
+

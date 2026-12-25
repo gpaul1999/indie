@@ -141,7 +141,8 @@ chains differ, sell on the dearer pool, from one wallet. Off by default.
 **Modes** (`[execution] mode` in the config, re-read every cycle):
 - `off` (default): never trades.
 - `dry_run`: reads balances, re-quotes, runs the transfer probe, then replies "🧪 Dry run: sẽ giao dịch …" with
-  the planned transactions. Nothing is signed. Needs the wallet key too, to read its balances.
+  the planned transactions. Nothing is signed. Needs only the wallet's public address (`WALLET_ADDRESS`)
+  to read its balances; the key is not needed.
 - `live`: sends the transactions.
 
 **Before the first transaction** of each trade, the bot:
@@ -154,11 +155,13 @@ chains differ, sell on the dearer pool, from one wallet. Off by default.
 5. runs a **transfer probe**: one `eth_call` flash-borrows the asset from each pool and sends it back. A
    transfer tax or a honeypot shows up here and the trade is skipped.
 
-A failed check replies "⏭ Không giao dịch …" with the reason.
+A failed check replies "⏭ Không giao dịch …" with the reason. The alert repeats every cycle, so this reply (and
+the dry-run plan) is sent at most once per alert per `cooldown_secs`.
 
 **Safety rules**, enforced in code (constitution principle VI):
-- Approvals go only to the venue's `router` in config or the LI.FI Diamond, for the exact amount, never
-  unlimited. A leftover allowance is set back to 0 after the trade.
+- Approvals go only to the venue's `router` in config or the LI.FI Diamond (`execution.lifi_diamond`), for
+  the exact amount, never unlimited. A leftover allowance is set back to 0 after the trade, and before the
+  bot asks "Bán ngay / Giữ".
 - Each swap goes through `multicall(deadline = now + 120 s, [exactInputSingle])` with `amountOutMinimum`.
   The buy gives up at most half of the profit above `min_profit_usd`. The sell's minimum is computed at sell
   time so the trade still keeps `min_profit_usd` after everything spent.
@@ -166,11 +169,14 @@ A failed check replies "⏭ Không giao dịch …" with the reason.
   (`send_rpc_url`) against sandwiches.
 - One trade at a time.
 - After a failed or abandoned trade, the asset is skipped for `cooldown_secs`.
-- Realized losses of `max_daily_loss_usd` within 24 h pause trading.
+- Realized losses of `max_daily_loss_usd` within 24 h pause trading, with a ⛔ message right after the trade
+  that reached it.
 
 **Messages**: one reply to the alert per transaction (step, amounts, explorer link), and a final line with the
 realized net (from balance changes, gas and bridge fees included) next to the estimate. Every live trade is
-appended to `out_dir/trades.jsonl`; on restart the daily-loss window is rebuilt from it.
+appended to `out_dir/trades.jsonl` (both venues with their prices, the spread, the estimate, every step with
+its tx hash, the balance changes, the realized net and the outcome); on restart the daily-loss window and the
+last `/resume` are rebuilt from it.
 
 **When a later leg cannot pay** (price moved after the buy, bridge refunded/failed, a revert), the bot asks with
 buttons **Bán ngay** / **Giữ**:
@@ -195,8 +201,10 @@ Refunds and arrivals are measured as balance changes since the trade started, so
 are never sold.
 
 **Chat commands** (only from `TELEGRAM_CHAT_ID`):
-- `/pause`, `/resume`: stop and restart trading. `/resume` also restarts the daily-loss count.
-- `/status`: mode, paused or not, wallet address, 24 h loss, open trade.
+- `/pause`, `/resume`: stop and restart trading. `/resume` also restarts the daily-loss count, and still does
+  after a restart.
+- `/status`: mode, paused or not, wallet address, 24 h loss, open trade, and the wallet's native coin, wrapped
+  native and stablecoin balances on every chain.
 
 **The wallet key** (`WALLET_PRIVATE_KEY`, plaintext in `.env` or the systemd env file) controls the wallet:
 - Use a **dedicated wallet** holding only the trading capital and a little native coin on each chain for gas.
@@ -211,3 +219,6 @@ are never sold.
 ```bash
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
+
+End-to-end tests of automatic trading on two local anvil chains with mock pools, routers, LI.FI and
+Telegram: `crates/dex-spread/e2e/README.md`.

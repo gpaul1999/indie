@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
+use alloy::primitives::Address;
 use serde::Deserialize;
 
 use crate::config::{Token, Venue};
@@ -43,6 +44,8 @@ pub struct ExecutionSettings {
     pub sell_back_slippage_bps: u32,
     /// Bridge taking longer than this is reported (polling continues).
     pub bridge_timeout_secs: u64,
+    /// The only bridge contract approved or called (FR-504, FR-506): LI.FI's Diamond.
+    pub lifi_diamond: Address,
 }
 
 impl Default for ExecutionSettings {
@@ -57,6 +60,7 @@ impl Default for ExecutionSettings {
             ask_timeout_secs: 300,
             sell_back_slippage_bps: 100,
             bridge_timeout_secs: 1_800,
+            lifi_diamond: crate::fees::LIFI_DIAMOND,
         }
     }
 }
@@ -523,6 +527,22 @@ mod tests {
         assert_eq!(
             err_path(|c| c.execution.bridge_timeout_secs = 59),
             "execution.bridge_timeout_secs"
+        );
+    }
+
+    #[test]
+    fn lifi_diamond_comes_from_config() {
+        let c = ScanConfig::from_toml("chains = {}\nvenues = []\n[execution]\nmode = \"live\"")
+            .unwrap();
+        assert_eq!(c.execution.lifi_diamond, crate::fees::LIFI_DIAMOND);
+        let c = ScanConfig::from_toml(
+            "chains = {}\nvenues = []\n[execution]\nlifi_diamond = \"0x0000000000000000000000000000000000000007\"",
+        )
+        .unwrap();
+        assert_eq!(c.execution.lifi_diamond, Address::with_last_byte(7));
+        assert_eq!(
+            ScanConfig::default_config().execution.lifi_diamond,
+            crate::fees::LIFI_DIAMOND
         );
     }
 

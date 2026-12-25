@@ -20,7 +20,9 @@ const RECEIPT_TIMEOUT: Duration = Duration::from_secs(300);
 const RECEIPT_POLL: Duration = Duration::from_secs(2);
 
 pub struct Wallet {
-    signer: PrivateKeySigner,
+    address: Address,
+    /// `None`: watch-only (`WALLET_ADDRESS`, enough for `dry_run`); `send` refuses.
+    signer: Option<PrivateKeySigner>,
 }
 
 impl fmt::Debug for Wallet {
@@ -43,12 +45,31 @@ impl Wallet {
     pub fn from_key(key: &str) -> Result<Self> {
         key.trim()
             .parse::<PrivateKeySigner>()
-            .map(|signer| Self { signer })
+            .map(|signer| Self {
+                address: signer.address(),
+                signer: Some(signer),
+            })
             .map_err(|_| anyhow!("WALLET_PRIVATE_KEY is not a valid hex private key"))
     }
 
+    /// From the value of `WALLET_ADDRESS`: balances can be read, nothing can be signed.
+    pub fn watch_only(address: &str) -> Result<Self> {
+        let address = address
+            .trim()
+            .parse::<Address>()
+            .map_err(|_| anyhow!("WALLET_ADDRESS is not a valid address"))?;
+        Ok(Self {
+            address,
+            signer: None,
+        })
+    }
+
     pub fn address(&self) -> Address {
-        self.signer.address()
+        self.address
+    }
+
+    pub fn can_sign(&self) -> bool {
+        self.signer.is_some()
     }
 
     /// Native coin balance and the balance of each of `tokens` on `chain`, at the latest block.
@@ -99,8 +120,11 @@ impl Wallet {
         input: Bytes,
         value: U256,
     ) -> Result<Sent> {
+        let Some(signer) = &self.signer else {
+            bail!("watch-only wallet (no WALLET_PRIVATE_KEY): cannot sign");
+        };
         let rpc = ProviderBuilder::new()
-            .wallet(EthereumWallet::from(self.signer.clone()))
+            .wallet(EthereumWallet::from(signer.clone()))
             .connect_http(chain.rpc_url.parse().context("invalid rpc_url")?);
         let tx = TransactionRequest::default()
             .with_from(self.address())
@@ -170,6 +194,18 @@ mod tests {
         assert_eq!(shown, "Wallet(0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266)");
         assert!(!shown.contains(&KEY[2..10]));
         assert!(Wallet::from_key(&KEY[2..]).is_ok());
+    }
+
+    #[test]
+    fn watch_only_wallet_reads_but_cannot_sign() {
+        let w = Wallet::watch_only(" 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266\n").unwrap();
+        assert_eq!(
+            w.address().to_string(),
+            "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+        );
+        assert!(!w.can_sign());
+        assert!(Wallet::from_key(KEY).unwrap().can_sign());
+        assert!(Wallet::watch_only("0x12").is_err());
     }
 
     #[test]

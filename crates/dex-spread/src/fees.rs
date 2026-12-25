@@ -179,6 +179,7 @@ impl Lifi {
         amount: U256,
         wallet: Address,
         slippage_bps: u32,
+        diamond: Address,
     ) -> Result<BridgeTx> {
         let body = self
             .get(&format!(
@@ -191,7 +192,7 @@ impl Lifi {
                 slippage_param(slippage_bps),
             ))
             .await?;
-        parse_bridge_tx(&body, from.0)
+        parse_bridge_tx(&body, from.0, diamond)
     }
 
     /// Where the bridge transfer `tx_hash` (sent on `from_chain`) stands.
@@ -250,7 +251,12 @@ pub struct BridgeTx {
 
 /// Read and check a `/quote` response with `transactionRequest`: the transaction and the token approval must
 /// both target the LI.FI Diamond, on `chain_id`.
-pub fn parse_bridge_tx(body: &serde_json::Value, chain_id: u64) -> Result<BridgeTx> {
+/// `diamond`: the LI.FI Diamond pinned in config; the transaction and approval must target it.
+pub fn parse_bridge_tx(
+    body: &serde_json::Value,
+    chain_id: u64,
+    diamond: Address,
+) -> Result<BridgeTx> {
     let quote = parse_bridge_quote(body)?;
     let tx = body
         .get("transactionRequest")
@@ -261,11 +267,11 @@ pub fn parse_bridge_tx(body: &serde_json::Value, chain_id: u64) -> Result<Bridge
             .ok_or_else(|| anyhow!("li.quest: bad {what}"))
     };
     let to = address_at(&tx["to"], "transactionRequest.to")?;
-    if to != LIFI_DIAMOND {
+    if to != diamond {
         bail!("li.quest: transaction target {to} is not the LI.FI Diamond");
     }
     let approval = address_at(&body["estimate"]["approvalAddress"], "approvalAddress")?;
-    if approval != LIFI_DIAMOND {
+    if approval != diamond {
         bail!("li.quest: approval address {approval} is not the LI.FI Diamond");
     }
     if tx["chainId"].as_u64() != Some(chain_id) {
@@ -560,7 +566,9 @@ mod tests {
 
     #[test]
     fn bridge_tx_is_read_and_pinned_to_the_diamond() {
-        let t = parse_bridge_tx(&tx_body(), 8453).unwrap();
+        let t = parse_bridge_tx(&tx_body(), 8453, LIFI_DIAMOND).unwrap();
+        // The Diamond comes from config: any other address is refused.
+        assert!(parse_bridge_tx(&tx_body(), 8453, Address::with_last_byte(7)).is_err());
         assert_eq!(t.to, LIFI_DIAMOND);
         assert_eq!(t.data, Bytes::from(vec![0xde, 0xad, 0xbe, 0xef]));
         assert_eq!(t.value, U256::from(10u64).pow(U256::from(18u8)));
@@ -572,7 +580,9 @@ mod tests {
                 x = &mut x[*k];
             }
             x[path[path.len() - 1]] = v;
-            parse_bridge_tx(&b, 8453).unwrap_err().to_string()
+            parse_bridge_tx(&b, 8453, LIFI_DIAMOND)
+                .unwrap_err()
+                .to_string()
         };
         let other = Address::with_last_byte(7).to_string();
         assert!(
@@ -583,7 +593,7 @@ mod tests {
         assert!(wrong(&["transactionRequest", "chainId"], 1.into()).contains("chain"));
         assert!(wrong(&["transactionRequest", "data"], "zz".into()).contains("data"));
         assert!(
-            parse_bridge_tx(&lifi_body(), 8453).is_err(),
+            parse_bridge_tx(&lifi_body(), 8453, LIFI_DIAMOND).is_err(),
             "no transactionRequest"
         );
     }
@@ -652,6 +662,7 @@ mod tests {
                 U256::from(5u8),
                 wallet,
                 40,
+                LIFI_DIAMOND,
             )
             .await
             .unwrap();

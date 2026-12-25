@@ -35,19 +35,20 @@ on-chain step is reported on Telegram. The profit floor is enforced on-chain thr
 | D2 | Size ladder | `trade_sizes_usd = [10, 20, 50, 100, 200, 500, 1000]`; `execution.max_trade_usd = 1000` | Answer 3 |
 | D3 | Minimum profit | `execution.min_profit_usd = 1` (net after every cost, at the worst price the swaps accept) | A 0-profit trade is pure risk |
 | D4 | Capital | Trade only with the low pool's **quote token** as held. If it is the wrapped native (WETH/WBNB/WPOL/WAVAX) and short, wrap native coin, keeping `execution.gas_reserve_usd = 10` of native for gas. If it is a stable and short → skip (no auto-conversion in v1). The sale proceeds stay in the high pool's quote token | Matches answer 4 without adding a third swap; trading size = min(best size, capital) |
-| D5 | Slippage | Budget = estimated net − `min_profit_usd`. Buy: `amountOutMinimum` = quoted × (1 − budget/2 ÷ size). Sell: `amountOutMinimum` = the amount that leaves exactly `min_profit_usd` after the actual cost so far. No budget → no trade | Answer 8, enforced on-chain |
-| D6 | Scam tokens | Before buying, a **transfer probe**: one `eth_call` with a code override that flash-borrows the asset from each pool and sends it back, measuring what arrives. Any transfer tax or blocked transfer → skip | The suspect filter only drops spreads > 50 %; it cannot see honeypots or taxed tokens, which can show a normal 3 % spread. Read-only, no allowlist needed |
+| D5 | Slippage | Budget = estimated net − `min_profit_usd`. Buy: `amountOutMinimum` = quoted × (1 − budget/2 ÷ size). Sell: `amountOutMinimum` = the amount that leaves exactly `min_profit_usd` after the actual cost so far. Cross-chain: the bridge's slippage gets half of what the buy leaves (budget/4, at most 3 %), so the sell keeps the rest. No budget → no trade | Answer 8, enforced on-chain |
+| D6 | Scam tokens | Before buying, a **transfer probe**: one `eth_call` with a code override that flash-borrows the asset from each pool and sends it back, measuring what arrives. Any transfer tax or blocked transfer → skip. Tolerance 0.01 % (1 bp), for tokens that round by a few wei; a real tax is ≥ 0.1 % | The suspect filter only drops spreads > 50 %; it cannot see honeypots or taxed tokens, which can show a normal 3 % spread. Read-only, no allowlist needed |
 | D7 | Ethereum MEV | Send Ethereum transactions through Flashbots Protect (`send_rpc_url = "https://rpc.flashbots.net"`); any chain can set `send_rpc_url` | A public mainnet swap with a slippage allowance is a sandwich target; reverted Protect txs cost no gas |
 | D8 | Concurrency | One trade at a time for the whole process; other deviations meanwhile are skipped (logged) | No balance or nonce races; v1 |
 | D9 | Repeats | After a failed or abandoned trade, the same asset is skipped for `execution.cooldown_secs = 3600` | Stops a failure loop; a successful trade needs none (the next cycle re-quotes) |
-| D10 | Daily loss | `execution.max_daily_loss_usd = 50`: realized losses in the last 24 h reaching it pause execution (Telegram notice) | Bounds the damage of a bug or a bad market |
+| D10 | Daily loss | `execution.max_daily_loss_usd = 50`: realized losses in the last 24 h reaching it pause execution (Telegram notice right after the trade that reached it, not as a reply to an alert) | Bounds the damage of a bug or a bad market |
 | D11 | Kill switch | Telegram `/pause` and `/resume` from the configured chat; `/status` shows mode, balances and the open trade | You can stop it from the phone |
 | D12 | Bridge wait | Poll LI.FI `/status` every 15 s; after `execution.bridge_timeout_secs = 1800` notify and keep polling up to 2 h | Bridges usually take 1–20 min |
 | D13 | Sell-back | After 5 min without an answer (`execution.ask_timeout_secs = 300`): sell where the token is (destination chain → high pool; source chain after a refund → low pool), accepting at most `execution.sell_back_slippage_bps = 100` below a fresh quote | Answer 6; the limit still blocks a sandwich |
 
 ## Requirements
 - **FR-501**: Execution runs only inside `watch`, only when `execution.mode` is `dry_run` or `live`. `live`
-  needs env `WALLET_PRIVATE_KEY`; the key is never written to logs, Telegram, errors or files.
+  needs env `WALLET_PRIVATE_KEY`; the key is never written to logs, Telegram, errors or files. `dry_run`
+  also works with only the public env `WALLET_ADDRESS` (watch-only, cannot sign; added 2026-12-25).
 - **FR-502**: Candidates: a 004 estimate that is **complete** (no unpriced cost, bridge quoted or not
   needed) with net ≥ `min_profit_usd`, an asset not cooling down, no trade in progress, execution not paused.
 - **FR-503**: Before any transaction: wallet balances (quote token, native for gas on every chain involved)
@@ -71,15 +72,17 @@ on-chain step is reported on Telegram. The profit floor is enforced on-chain thr
   partial/refunded/failed, revert), Telegram asks with buttons **Bán ngay** / **Giữ**. Only the configured
   chat counts. No answer in `ask_timeout_secs` → sell back (D13). **Giữ** → the bot leaves the position to the
   user.
-- **FR-509**: Every trade is appended to `out_dir/trades.jsonl`: deviation, estimate, steps with tx hashes,
-  balance changes, realized net, outcome.
+- **FR-509**: Every trade is appended to `out_dir/trades.jsonl`: deviation (both venues with price and quote
+  token, spread), estimate, steps with tx hashes, balance changes, realized net, outcome. A `/resume` appends a
+  `{"resumed_at": …}` line, so a restart keeps not counting the losses before it.
 - **FR-510**: `max_daily_loss_usd`, `cooldown_secs`, `/pause` `/resume` `/status` as in D9–D11. A restart
   starts unpaused, with the daily-loss window rebuilt from `trades.jsonl`, unless a live trade was interrupted
   (`out_dir/open_trade.json` present): then it starts paused and lists what to check (added 2026-12-25 after
   review). A transaction without receipt, a bridge without refund or past 2 h, or unreadable final balances also
   pause execution until `/resume`.
 - **FR-511**: `dry_run` runs FR-502 – FR-503 and the probe for real, then sends one "sẽ thực hiện" message
-  with the planned transactions instead of signing them.
+  with the planned transactions instead of signing them. That message and the "⏭" skip reason go out at most
+  once per alert per `cooldown_secs`, since the alert itself repeats every cycle.
 
 ## Success criteria
 - **SC-501**: On anvil (mock routers, tokens, bridge, LI.FI and Telegram), a same-chain and a cross-chain

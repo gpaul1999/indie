@@ -198,3 +198,4 @@ cooldown_secs = 3600         # skip an asset this long after a failed or abandon
 ask_timeout_secs = 300       # leg failed halfway: wait this long for "Bán ngay"/"Giữ", then sell back
 sell_back_slippage_bps = 100 # sell-back accepts at most 1 % below a fresh quote
 bridge_timeout_secs = 1800   # report a bridge taking longer than this (polling continues up to 2 h)
+lifi_diamond = "0x1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE" # the only bridge contract approved or called

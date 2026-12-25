@@ -335,17 +335,24 @@ async fn run_watch(args: WatchArgs) -> i32 {
 
     let _ = tx.send(always(notify::format_startup(&config)));
 
-    // Automatic trading (specs/005): needs the one wallet key, read once from env (or `.env`) and never
-    // printed. Without it, `execution.mode` other than "off" only produces a notice.
-    let executor = match env("WALLET_PRIVATE_KEY").map(|k| wallet::Wallet::from_key(&k)) {
+    // Automatic trading (specs/005): signing needs the one wallet key, read once from env (or `.env`) and
+    // never printed. `dry_run` also works watch-only from the public `WALLET_ADDRESS` (FR-501). Without
+    // either, `execution.mode` other than "off" only produces a notice.
+    let wallet = match (env("WALLET_PRIVATE_KEY"), env("WALLET_ADDRESS")) {
+        (Some(k), _) => Some(wallet::Wallet::from_key(&k)),
+        (None, Some(a)) => Some(wallet::Wallet::watch_only(&a)),
+        (None, None) => None,
+    };
+    let executor = match wallet {
         Some(Ok(w)) => {
             let ex = Arc::new(execute::Executor::new(w, lifi.clone(), tx.clone(), &config));
             let updates = notify::Telegram::new(client, &api, &token, &chat_id);
             tokio::spawn(ex.clone().run_updates(updates));
             let _ = tx.send(always(format!(
-                "🤖 Giao dịch tự động: execution.mode = \"{}\" · ví {}. Lệnh: /status /pause /resume",
+                "🤖 Giao dịch tự động: execution.mode = \"{}\" · ví {}{}. Lệnh: /status /pause /resume",
                 config.execution.mode.name(),
-                ex.address()
+                ex.address(),
+                if ex.can_sign() { "" } else { " (chỉ đọc, chỉ dry_run)" }
             )));
             Some(ex)
         }
@@ -356,7 +363,7 @@ async fn run_watch(args: WatchArgs) -> i32 {
         None => {
             if config.execution.mode != scan::config::ExecutionMode::Off {
                 let _ = tx.send(always(
-                    "⚠ execution.mode khác \"off\" nhưng chưa có WALLET_PRIVATE_KEY: không giao dịch."
+                    "⚠ execution.mode khác \"off\" nhưng chưa có WALLET_PRIVATE_KEY (hoặc WALLET_ADDRESS cho dry_run): không giao dịch."
                         .into(),
                 ));
             }
