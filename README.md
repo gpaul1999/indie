@@ -182,6 +182,18 @@ buttons **Bán ngay** / **Giữ**:
 A bridge that delivers another token than asked (LI.FI `PARTIAL`) is reported and left to you, since the bot
 has no pool data for that token.
 
+**When the bot cannot be sure what happened**, it stops and pauses trading (⛔ message listing what to check, then
+`/resume`):
+- A transaction gets no receipt within 5 minutes. It may still be mined later, and the next transaction could
+  reuse its nonce, so nothing more is sent, not even an approval revoke.
+- A bridge fails with no refund seen, runs past 2 hours, or delivers another token.
+- The final balances cannot be read. The result is then never counted as 0.
+- The service stopped in the middle of a live trade. `out_dir/open_trade.json`, written when a trade starts and
+  removed when it ends cleanly, is found on the next start, which then starts paused. `/resume` removes it.
+
+Refunds and arrivals are measured as balance changes since the trade started, so tokens the wallet already held
+are never sold.
+
 **Chat commands** (only from `TELEGRAM_CHAT_ID`):
 - `/pause`, `/resume`: stop and restart trading. `/resume` also restarts the daily-loss count.
 - `/status`: mode, paused or not, wallet address, 24 h loss, open trade.

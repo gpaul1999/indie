@@ -74,7 +74,10 @@ on-chain step is reported on Telegram. The profit floor is enforced on-chain thr
 - **FR-509**: Every trade is appended to `out_dir/trades.jsonl`: deviation, estimate, steps with tx hashes,
   balance changes, realized net, outcome.
 - **FR-510**: `max_daily_loss_usd`, `cooldown_secs`, `/pause` `/resume` `/status` as in D9–D11. A restart
-  starts unpaused, with the daily-loss window rebuilt from `trades.jsonl`.
+  starts unpaused, with the daily-loss window rebuilt from `trades.jsonl`, unless a live trade was interrupted
+  (`out_dir/open_trade.json` present): then it starts paused and lists what to check (added 2026-12-25 after
+  review). A transaction without receipt, a bridge without refund or past 2 h, or unreadable final balances also
+  pause execution until `/resume`.
 - **FR-511**: `dry_run` runs FR-502 – FR-503 and the probe for real, then sends one "sẽ thực hiện" message
   with the planned transactions instead of signing them.
 
@@ -105,3 +108,7 @@ See [tasks.md](./tasks.md).
 | 2026-12-22 | Anvil e2e, 1 % transfer-tax token / honeypot token | Pass: both skipped by the transfer probe before any transaction |
 | 2026-12-22 | Anvil e2e, dry_run + `/status` | Pass: one "🧪 Dry run" plan message, no transaction; `/status` shows mode, address, loss |
 | 2026-12-22 | All e2e outputs (stdout, stderr, Telegram, LI.FI log, journal) | Pass: wallet key, bot token and RPC API keys absent |
+| 2026-12-25 | Review fixes re-run: all scenarios above on the rebuilt binary | Pass, same numbers |
+| 2026-12-25 | Anvil e2e, wallet already holds 50 UNI on Base, LI.FI reports FAILED with no refund | Pass: the 50 UNI are not sold; trade `held`, execution paused, `open_trade.json` kept |
+| 2026-12-25 | Anvil e2e, service killed while the bridge is pending, then restarted | Pass: "⛔ … chưa kết thúc" with the checklist, starts paused (`/status`), the next cycle does not trade |
+| 2026-12-25 | Anvil e2e, source chain stops mining after the LI.FI quote (approve without receipt) | Pass: after 5 min no further transaction (no revoke), trade `held`, paused with the tx link |

@@ -38,6 +38,9 @@ const BRIDGE_POLL: Duration = Duration::from_secs(15);
 /// After this the bridge is left to the operator (D12).
 const BRIDGE_GIVE_UP: Duration = Duration::from_secs(2 * 3_600);
 const UPDATES_LONG_POLL_SECS: u64 = 20;
+/// The final balance read is retried before the result is declared unknown.
+const FINAL_READ_RETRIES: usize = 3;
+const FINAL_READ_GAP: Duration = Duration::from_secs(5);
 
 pub struct Executor {
     wallet: Wallet,
@@ -53,6 +56,8 @@ pub struct Executor {
     /// Ask flow: question id → where the button answer goes (`true` = sell now).
     asks: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
     next_ask: AtomicU64,
+    /// `open_trade.json` of the config at start; removed by `/resume` once the operator has checked.
+    marker: PathBuf,
 }
 
 /// How a trade ended (journal `outcome`).
@@ -87,16 +92,25 @@ impl Executor {
         config: &ScanConfig,
     ) -> Self {
         let journal = std::fs::read_to_string(journal_path(config)).unwrap_or_default();
+        let mut gate = Gate::from_journal(&journal);
+        if let Ok(marker) = std::fs::read_to_string(open_trade_path(config)) {
+            let _ = tx.send(plain(recover_interrupted(
+                &mut gate,
+                &marker,
+                Timestamp::now(),
+            )));
+        }
         Self {
             wallet,
             lifi,
             tx,
             busy: tokio::sync::Mutex::new(()),
-            gate: Mutex::new(Gate::from_journal(&journal)),
+            gate: Mutex::new(gate),
             settings: Mutex::new(config.execution.clone()),
             open: Mutex::new(None),
             asks: Mutex::new(HashMap::new()),
             next_ask: AtomicU64::new(1),
+            marker: open_trade_path(config),
         }
     }
 
@@ -210,6 +224,10 @@ impl Executor {
                 Some("⏸ Đã tạm dừng giao dịch tự động. Gửi /resume để chạy lại.".into())
             }
             "/resume" => {
+                // Not during a trade: its marker must survive until it ends.
+                if self.busy.try_lock().is_ok() {
+                    let _ = std::fs::remove_file(&self.marker);
+                }
                 self.gate.lock().unwrap().resume(Timestamp::now());
                 Some(
                     "▶ Giao dịch tự động chạy lại (lỗ trước đó không còn tính vào giới hạn ngày)."
@@ -242,12 +260,22 @@ impl Executor {
         });
     }
 
-    fn finish(&self, config: &ScanConfig, asset: &str, net: I256, outcome: &Outcome, line: String) {
+    /// Record a finished trade; `net: None` (balances unreadable) still starts the cooldown.
+    fn finish(
+        &self,
+        config: &ScanConfig,
+        asset: &str,
+        net: Option<I256>,
+        outcome: &Outcome,
+        line: String,
+    ) {
         let now = Timestamp::now();
-        self.gate
-            .lock()
-            .unwrap()
-            .record(asset, now, net, *outcome != Outcome::Done);
+        self.gate.lock().unwrap().record(
+            asset,
+            now,
+            net.unwrap_or_default(),
+            net.is_none() || *outcome != Outcome::Done,
+        );
         if let Err(e) = append_line(&journal_path(config), &line) {
             eprintln!("trades.jsonl: {e}");
         }
@@ -438,6 +466,8 @@ struct Prepared {
     wrap: U256,
     buy_min: U256,
     gas_high: GasContext,
+    /// Native coin price on the high chain (checked non-zero in `prepare`).
+    native_high: UsdPrice,
 }
 
 /// One trade in progress.
@@ -451,6 +481,10 @@ struct Run<'a> {
     /// (chain key, token, spender) of every approval made, revoked at the end if anything is left.
     approved: Vec<(String, Address, Address)>,
     steps: Vec<serde_json::Value>,
+    /// A transaction got no receipt: its nonce may still be pending, so nothing more is sent.
+    halted: bool,
+    /// What the operator must check by hand; non-empty → execution pauses after this trade.
+    manual: Vec<String>,
 }
 
 /// Where an unsold asset sits, for the ask flow.
@@ -476,6 +510,8 @@ impl<'a> Run<'a> {
             start: Vec::new(),
             approved: Vec::new(),
             steps: Vec::new(),
+            halted: false,
+            manual: Vec::new(),
         }
     }
 
@@ -513,9 +549,67 @@ impl<'a> Run<'a> {
                 return;
             }
         };
+        let marker = open_trade_path(self.config);
+        if let Err(e) = self.write_marker(&marker) {
+            self.say(format!(
+                "⏭ Không giao dịch: không ghi được {}: {e}",
+                marker.display()
+            ));
+            return;
+        }
         let outcome = self.execute(&p).await;
         self.revoke_leftovers().await;
         self.report(&p, &outcome).await;
+        if self.manual.is_empty() {
+            let _ = std::fs::remove_file(&marker);
+        } else {
+            // Kept, so a restart also stays paused until the operator has looked.
+            self.ex.gate.lock().unwrap().pause();
+            self.say(format!(
+                "⛔ Giao dịch tự động đã tạm dừng. Hãy kiểm tra thủ công:\n• {}\nRồi gửi /resume.",
+                self.manual.join("\n• ")
+            ));
+        }
+    }
+
+    /// `open_trade.json`: what a restart must report if this trade never finishes (FR-504, FR-510).
+    fn write_marker(&self, path: &Path) -> std::io::Result<()> {
+        let (low, high) = (&self.d.low, &self.d.high);
+        let mut check = vec![
+            format!(
+                "allowance {} → router {} ({})",
+                low.quote_token.symbol, low.dex, low.chain_name
+            ),
+            format!(
+                "allowance {} → router {} ({})",
+                high.asset_token.symbol, high.dex, high.chain_name
+            ),
+            format!(
+                "số dư {} trên {} và {}",
+                low.asset_token.symbol, low.chain_name, high.chain_name
+            ),
+        ];
+        if self.d.kind == DeviationKind::CrossChain {
+            check.push(format!(
+                "allowance {} → LI.FI ({}), bridge đang chạy",
+                low.asset_token.symbol, low.chain_name
+            ));
+        }
+        let marker = serde_json::json!({
+            "asset": low.asset_label,
+            "started_at": Timestamp::now().to_string(),
+            "check": check,
+        });
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, marker.to_string())
+    }
+
+    /// The trade must stop sending: `reason` goes to the operator.
+    fn halt(&mut self, reason: String) {
+        self.halted = true;
+        self.manual.push(reason);
     }
 
     async fn prepare(&mut self, est: &Trade) -> Result<Prepared, String> {
@@ -595,13 +689,30 @@ impl<'a> Run<'a> {
                 .ok_or("phí wrap tràn số")?
         };
         // Buy approval, plus the sell (same chain) or bridge (cross-chain) approval on the low chain.
-        let mut extra = approve_low * U256::from(2u8) + wrap_usd;
-        let mut low_gas_need = trade.gas_low_usd.unwrap_or_default() + extra;
-        if d.kind == DeviationKind::CrossChain {
-            let hn = &high_chain.wrapped_native;
-            let approve_high = fees::tx_gas_usd(APPROVE_GAS, &gas_high, native_high, hn.decimals)
-                .ok_or("phí approve tràn số")?;
-            extra += approve_high;
+        let hn = &high_chain.wrapped_native;
+        let cross = d.kind == DeviationKind::CrossChain;
+        let approve_high = if cross {
+            fees::tx_gas_usd(APPROVE_GAS, &gas_high, native_high, hn.decimals)
+                .ok_or("phí approve tràn số")?
+        } else {
+            U256::ZERO
+        };
+        let extra = approve_low * U256::from(2u8) + wrap_usd + approve_high;
+        let needs = GasNeeds {
+            buy: trade.gas_low_usd.ok_or("chưa tính được gas mua")?,
+            sell: trade.gas_high_usd.ok_or("chưa tính được gas bán")?,
+            approvals_low: approve_low * U256::from(2u8) + wrap_usd,
+            approve_high,
+            bridge: match &trade.bridge {
+                profit::Bridge::Quoted(q) => q.extra_usd,
+                _ => U256::ZERO,
+            },
+        };
+        let (need_low, need_high) = needs.split(d.kind);
+        let have_low =
+            profit::amount_to_usd(native_bal.saturating_sub(wrap), wn.decimals, native_low);
+        let mut checks = vec![(low_chain, wn, have_low, need_low)];
+        if cross {
             let (native_high_bal, _) = wallet.balances(high_chain, &[]).await.map_err(|e| {
                 format!(
                     "đọc số dư {}: {}",
@@ -609,30 +720,19 @@ impl<'a> Run<'a> {
                     chain_error(&e, high_chain)
                 )
             })?;
-            let have = profit::amount_to_usd(native_high_bal, hn.decimals, native_high);
-            let need = trade.gas_high_usd.unwrap_or_default() + approve_high;
+            let have_high = profit::amount_to_usd(native_high_bal, hn.decimals, native_high);
+            checks.push((high_chain, hn, have_high, need_high));
+        }
+        for (chain, native, have, need) in checks {
             if have < need {
                 return Err(format!(
                     "không đủ {} trả gas trên {} (có ~{} USD, cần ~{} USD)",
-                    native_symbol(hn),
-                    high_chain.name,
+                    native_symbol(native),
+                    chain.name,
                     money(have),
                     money(need)
                 ));
             }
-            if let profit::Bridge::Quoted(q) = &trade.bridge {
-                low_gas_need += q.extra_usd;
-            }
-        }
-        let have = profit::amount_to_usd(native_bal.saturating_sub(wrap), wn.decimals, native_low);
-        if have < low_gas_need {
-            return Err(format!(
-                "không đủ {} trả gas trên {} (có ~{} USD, cần ~{} USD)",
-                native_symbol(wn),
-                low_chain.name,
-                money(have),
-                money(low_gas_need)
-            ));
         }
         let budget = plan::slippage_budget(trade.net_usd, s.min_profit_usd, extra).ok_or_else(|| {
             format!(
@@ -667,6 +767,7 @@ impl<'a> Run<'a> {
             wrap,
             buy_min,
             gas_high,
+            native_high,
         })
     }
 
@@ -677,6 +778,18 @@ impl<'a> Run<'a> {
             .iter()
             .find(|h| h.chain == v.chain_key && h.token == Some(v.quote_token.address));
         h.map_or(v.quote_usd, |h| h.usd)
+    }
+
+    /// USD gas of the sell on the high chain (swap + its approval). Overflow counts as unpayable
+    /// (`U256::MAX`), so a minimum is never loosened.
+    fn sell_gas_usd(&self, p: &Prepared, pool_gas: u64) -> UsdPrice {
+        let dec = self.chain(&self.d.high).wrapped_native.decimals;
+        let swap = fees::swap_gas_usd(pool_gas, &p.gas_high, p.native_high, dec);
+        let approve = fees::tx_gas_usd(APPROVE_GAS, &p.gas_high, p.native_high, dec);
+        match (swap, approve) {
+            (Some(a), Some(b)) => a.saturating_add(b),
+            _ => U256::MAX,
+        }
     }
 
     fn native_price(&self, v: &VenuePrice) -> Result<UsdPrice, String> {
@@ -782,6 +895,26 @@ impl<'a> Run<'a> {
             .collect()
     }
 
+    /// What this trade gained of `token` on `chain` since its start, at most `cap` (see `gained`).
+    async fn gained_since_start(
+        &self,
+        chain: &ScanChain,
+        token: Address,
+        cap: U256,
+    ) -> Result<U256, String> {
+        let key = chain_key(self.config, chain);
+        let i = self
+            .holdings
+            .iter()
+            .position(|h| h.chain == key && h.token == Some(token))
+            .expect("the asset is a holding of the trade");
+        Ok(gained(
+            self.start[i],
+            self.balance_of(chain, token).await?,
+            cap,
+        ))
+    }
+
     async fn balance_of(&self, chain: &ScanChain, token: Address) -> Result<U256, String> {
         let (_, b) = self
             .ex
@@ -851,15 +984,15 @@ impl<'a> Run<'a> {
             .allowance(chain, token.address, spender)
             .await
             .map_err(|e| chain_error(&e, chain))?;
-        if current == amount_wanted {
-            return Ok(());
+        for value in approval_steps(current, amount_wanted) {
+            let step = if value.is_zero() {
+                "Approve về 0"
+            } else {
+                "Approve"
+            };
+            self.approve_tx(step, chain, token, spender, value).await?;
         }
-        if !current.is_zero() {
-            self.approve_tx("Approve về 0", chain, token, spender, U256::ZERO)
-                .await?;
-        }
-        self.approve_tx("Approve", chain, token, spender, amount_wanted)
-            .await
+        Ok(())
     }
 
     async fn approve_tx(
@@ -888,37 +1021,52 @@ impl<'a> Run<'a> {
     }
 
     /// Leftover allowances after the trade go back to 0 (FR-504, SC-501).
+    /// Also run before the ask flow waits, so no allowance stays live while it waits.
     async fn revoke_leftovers(&mut self) {
         for (key, token, spender) in self.approved.clone() {
             let chain = &self.config.chains[&key];
-            let Ok(left) = self.ex.wallet.allowance(chain, token, spender).await else {
-                self.say(format!(
-                    "⚠ Không đọc được allowance còn lại trên {}; hãy kiểm tra thủ công.",
-                    chain.name
-                ));
-                continue;
+            let h = self
+                .holdings
+                .iter()
+                .find(|h| h.chain == key && h.token == Some(token))
+                .expect("approvals are only made for tokens of the trade");
+            let t = Token {
+                symbol: h.symbol.clone(),
+                address: token,
+                decimals: h.decimals,
+            };
+            let what = format!(
+                "allowance {} → {} ({})",
+                t.symbol,
+                spender_name(self.config, chain, spender),
+                chain.name
+            );
+            let left = match self.ex.wallet.allowance(chain, token, spender).await {
+                Ok(left) => left,
+                Err(_) => {
+                    self.manual.push(format!("{what}: không đọc được"));
+                    continue;
+                }
             };
             if left.is_zero() {
                 continue;
             }
-            let t = self
-                .holdings
-                .iter()
-                .find(|h| h.chain == key && h.token == Some(token))
-                .map(|h| Token {
-                    symbol: h.symbol.clone(),
-                    address: token,
-                    decimals: h.decimals,
-                })
-                .unwrap_or(Token {
-                    symbol: "token".into(),
-                    address: token,
-                    decimals: 18,
-                });
-            let _ = self
+            // Halted: a revoke would be one more transaction behind the one without a receipt.
+            if self.halted {
+                self.manual
+                    .push(format!("{what}: còn {}", amount(left, t.decimals)));
+                continue;
+            }
+            if self
                 .approve_tx("Thu hồi approve", chain, &t, spender, U256::ZERO)
-                .await;
+                .await
+                .is_err()
+            {
+                self.manual
+                    .push(format!("{what}: thu hồi không thành công"));
+            }
         }
+        self.approved.clear();
     }
 
     /// Sign and send one transaction, report it, record it. `Err` unless it succeeded on-chain.
@@ -931,6 +1079,11 @@ impl<'a> Run<'a> {
         value: U256,
         detail: &str,
     ) -> Result<alloy::primitives::TxHash, String> {
+        if self.halted {
+            return Err(format!(
+                "{step}: không gửi vì giao dịch trước chưa có receipt"
+            ));
+        }
         let sent = self
             .ex
             .wallet
@@ -947,7 +1100,12 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// Journal the step; a transaction without a receipt halts the trade (it may still be mined, and the
+    /// next one could reuse its nonce).
     fn record(&mut self, step: &str, chain: &ScanChain, sent: &Result<Sent, String>) {
+        if let Ok(Sent::NoReceipt(h)) = sent {
+            self.halt(format!("{step} trên {}: {}", chain.name, tx_link(chain, h)));
+        }
         let (tx, status) = match sent {
             Ok(Sent::Success(h)) => (Some(h.to_string()), "success".to_string()),
             Ok(Sent::Reverted(h)) => (Some(h.to_string()), "reverted".into()),
@@ -971,6 +1129,11 @@ impl<'a> Run<'a> {
     ) -> Result<U256, String> {
         let chain = self.chain(v);
         let router = router(self.config, v)?;
+        if self.halted {
+            return Err(format!(
+                "{step}: không gửi vì giao dịch trước chưa có receipt"
+            ));
+        }
         let (token_in, token_out) = if buy {
             (&v.quote_token, &v.asset_token)
         } else {
@@ -1059,11 +1222,7 @@ impl<'a> Run<'a> {
             }
             Err(e) => return self.ask(position, format!("báo giá bán lỗi: {e}")).await,
         };
-        let native = self.native_price(high).unwrap_or_default();
-        let hn = &chain.wrapped_native;
-        let sell_gas = fees::swap_gas_usd(quote.pool_gas, &p.gas_high, native, hn.decimals)
-            .unwrap_or_default()
-            + fees::tx_gas_usd(APPROVE_GAS, &p.gas_high, native, hn.decimals).unwrap_or_default();
+        let sell_gas = self.sell_gas_usd(p, quote.pool_gas);
         let so_far = match self.changes(false).await {
             Ok(c) => c,
             Err(e) => return self.ask(position, format!("đọc số dư lỗi: {e}")).await,
@@ -1136,12 +1295,7 @@ impl<'a> Run<'a> {
         let so_far = self.changes(false).await;
         let worth = match (sell, so_far) {
             (Ok(Some(q)), Ok(so_far)) => {
-                let native = self.native_price(high).unwrap_or_default();
-                let hn = &high_chain.wrapped_native;
-                let gas = fees::swap_gas_usd(q.pool_gas, &p.gas_high, native, hn.decimals)
-                    .unwrap_or_default()
-                    + fees::tx_gas_usd(APPROVE_GAS, &p.gas_high, native, hn.decimals)
-                        .unwrap_or_default();
+                let gas = self.sell_gas_usd(p, q.pool_gas);
                 let after_bridge = so_far - I256::try_from(bt.quote.extra_usd).unwrap_or(I256::MAX);
                 let required =
                     plan::sell_required_usd(after_bridge, gas, self.settings().min_profit_usd);
@@ -1205,9 +1359,18 @@ impl<'a> Run<'a> {
                 Ok(BridgeStatus::Done { amount: got, token })
                     if token == high.asset_token.address =>
                 {
-                    // What the wallet really holds caps what LI.FI reports.
-                    let held = self.balance_of(high_chain, token).await.unwrap_or(got);
-                    let got = got.min(held);
+                    // What this trade really gained there caps what LI.FI reports.
+                    let got = match self.gained_since_start(high_chain, token, got).await {
+                        Ok(g) => g,
+                        Err(e) => {
+                            let why = format!(
+                                "bridge xong nhưng không đọc được số dư {}: {e}",
+                                high_chain.name
+                            );
+                            self.manual.push(why.clone());
+                            return Err(Outcome::Held(why));
+                        }
+                    };
                     self.say(format!(
                         "✅ Bridge xong: nhận {} {} trên {}",
                         amount(got, high.asset_token.decimals),
@@ -1224,18 +1387,17 @@ impl<'a> Run<'a> {
                         "bridge giao token khác ({} đơn vị của {token}) trên {}; bot không tự bán token này",
                         got, high_chain.name
                     );
-                    self.say(format!("⚠ {why}. Hãy xử lý thủ công."));
+                    self.manual.push(why.clone());
                     return Err(Outcome::Held(why));
                 }
                 Ok(BridgeStatus::Refunded) | Ok(BridgeStatus::Failed(_)) => {
-                    let back = self
-                        .balance_of(low_chain, low.asset_token.address)
+                    let held = self
+                        .gained_since_start(low_chain, low.asset_token.address, bought)
                         .await
                         .unwrap_or_default();
-                    let held = back.min(bought);
                     if held.is_zero() {
                         let why = "bridge thất bại, chưa thấy token hoàn về".to_string();
-                        self.say(format!("⚠ {why}. Hãy kiểm tra thủ công."));
+                        self.manual.push(format!("{why} ({})", low_chain.name));
                         return Err(Outcome::Held(why));
                     }
                     return Err(self
@@ -1253,10 +1415,8 @@ impl<'a> Run<'a> {
                 ));
             }
             if waited >= BRIDGE_GIVE_UP {
-                let why = "bridge quá 2 giờ chưa xong".to_string();
-                self.say(format!(
-                    "⚠ {why}; bot ngừng theo dõi, hãy kiểm tra thủ công."
-                ));
+                let why = format!("bridge quá 2 giờ chưa xong: {}", tx_link(low_chain, &hash));
+                self.manual.push(why.clone());
                 return Err(Outcome::Held(why));
             }
         }
@@ -1264,6 +1424,11 @@ impl<'a> Run<'a> {
 
     /// Ask flow (FR-508, D13): "Bán ngay" / "Giữ"; no answer within `ask_timeout_secs` sells back.
     async fn ask(&mut self, pos: Position<'_>, reason: String) -> Outcome {
+        if self.halted {
+            return Outcome::Held(reason);
+        }
+        // No allowance stays live while the question waits (FR-504).
+        self.revoke_leftovers().await;
         let s = self.settings();
         let id = self.ex.next_ask.fetch_add(1, Ordering::Relaxed);
         let (answer_tx, answer_rx) = oneshot::channel();
@@ -1338,10 +1503,17 @@ impl<'a> Run<'a> {
 
     /// Final message and journal line: realized net from balance changes next to the estimate (FR-507, FR-509).
     async fn report(&mut self, p: &Prepared, outcome: &Outcome) {
-        let now = self.read().await;
+        let mut now = self.read().await;
+        for _ in 0..FINAL_READ_RETRIES {
+            if now.is_ok() {
+                break;
+            }
+            tokio::time::sleep(FINAL_READ_GAP).await;
+            now = self.read().await;
+        }
         let (net, changes) = match &now {
             Ok(now) => (
-                plan::value_of_changes(&self.change_list(now, true)),
+                Some(plan::value_of_changes(&self.change_list(now, true))),
                 self.holdings
                     .iter()
                     .zip(&self.start)
@@ -1356,7 +1528,12 @@ impl<'a> Run<'a> {
                     })
                     .collect(),
             ),
-            Err(_) => (I256::ZERO, Vec::new()),
+            Err(e) => {
+                // Unknown result: never counted as zero; the operator checks before trading resumes.
+                self.manual
+                    .push(format!("lãi/lỗ thực tế: không đọc được số dư ({e})"));
+                (None, Vec::new())
+            }
         };
         let (icon, what) = match outcome {
             Outcome::Done => ("🏁", "hoàn tất".to_string()),
@@ -1364,9 +1541,9 @@ impl<'a> Run<'a> {
             Outcome::Held(r) => ("✋", format!("đang giữ token: {r}")),
             Outcome::SoldBack(r) => ("↩", format!("đã bán lại: {r}")),
         };
-        let net_text = match &now {
-            Ok(_) => format!("{} USD", signed_money(net)),
-            Err(e) => format!("không đọc được số dư ({e})"),
+        let net_text = match net {
+            Some(net) => format!("{} USD", signed_money(net)),
+            None => "không đọc được số dư".to_string(),
         };
         self.say(format!(
             "{icon} {} {}: lãi thực tế {net_text} (ước tính {} USD ở {} USD)",
@@ -1388,8 +1565,8 @@ impl<'a> Run<'a> {
             "high": side(&self.d.high),
             "size_usd": p.trade.size_usd,
             "estimate_net_e18": p.trade.net_usd.to_string(),
-            "realized_net_e18": net.to_string(),
-            "realized_net_usd": signed_money(net),
+            "realized_net_e18": net.map(|n| n.to_string()),
+            "realized_net_usd": net.map(signed_money),
             "outcome": outcome.name(),
             "reason": reason,
             "steps": self.steps,
@@ -1403,6 +1580,80 @@ impl<'a> Run<'a> {
             line.to_string(),
         );
     }
+}
+
+/// Approve transactions (their amounts) that take an allowance from `current` to exactly `wanted`
+/// (FR-504): nothing if it is already there, a reset to 0 before any other non-zero amount.
+fn approval_steps(current: U256, wanted: U256) -> Vec<U256> {
+    match (current == wanted, current.is_zero(), wanted.is_zero()) {
+        (true, _, _) => vec![],
+        (false, true, _) => vec![wanted],
+        (false, false, true) => vec![U256::ZERO],
+        (false, false, false) => vec![U256::ZERO, wanted],
+    }
+}
+
+/// USD gas each part of a trade costs, to check the wallet can pay it on each chain (FR-503).
+#[derive(Debug, Clone, Copy)]
+struct GasNeeds {
+    buy: UsdPrice,
+    sell: UsdPrice,
+    /// Approvals and wrapping on the low chain.
+    approvals_low: UsdPrice,
+    /// The sell's approval on the high chain (cross-chain only).
+    approve_high: UsdPrice,
+    /// The bridge's own cost, paid on the low chain (cross-chain only).
+    bridge: UsdPrice,
+}
+
+impl GasNeeds {
+    /// (needed on the low chain, needed on the high chain); same chain: everything on the one chain.
+    fn split(&self, kind: DeviationKind) -> (UsdPrice, UsdPrice) {
+        match kind {
+            DeviationKind::SameChain => (self.buy + self.sell + self.approvals_low, U256::ZERO),
+            DeviationKind::CrossChain => (
+                self.buy + self.approvals_low + self.bridge,
+                self.sell + self.approve_high,
+            ),
+        }
+    }
+}
+
+/// What this trade got back of a token: the balance above its start, at most `cap` (what it put in).
+/// Tokens the wallet held before the trade are never counted.
+fn gained(start: U256, now: U256, cap: U256) -> U256 {
+    now.saturating_sub(start).min(cap)
+}
+
+fn open_trade_path(config: &ScanConfig) -> PathBuf {
+    config.settings.out_dir.join("open_trade.json")
+}
+
+/// After a restart that found `open_trade.json` (a live trade never finished): pause, cool the asset down
+/// and return the notice listing what to check by hand.
+fn recover_interrupted(gate: &mut Gate, marker: &str, now: Timestamp) -> String {
+    gate.pause();
+    let v: serde_json::Value = serde_json::from_str(marker).unwrap_or_default();
+    let asset = v["asset"].as_str().unwrap_or("?");
+    if v["asset"].is_string() {
+        gate.record(asset, now, I256::ZERO, true);
+    }
+    let check: Vec<&str> = v["check"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.as_str())
+        .collect();
+    format!(
+        "⛔ Giao dịch {asset} bắt đầu lúc {} chưa kết thúc (bot bị dừng/khởi động lại giữa chừng). \
+         Giao dịch tự động đang tạm dừng. Hãy kiểm tra ví thủ công:\n• {}\nRồi gửi /resume.",
+        v["started_at"].as_str().unwrap_or("?"),
+        if check.is_empty() {
+            "số dư và allowance".to_string()
+        } else {
+            check.join("\n• ")
+        }
+    )
 }
 
 /// The venue's router from config; execution needs one on both venues.
@@ -1444,6 +1695,75 @@ mod tests {
 
     fn usd(n: u64) -> UsdPrice {
         U256::from(n) * one_usd()
+    }
+
+    #[test]
+    fn approval_steps_are_exact_and_reset_first() {
+        let (z, five, nine) = (U256::ZERO, U256::from(5u8), U256::from(9u8));
+        assert_eq!(approval_steps(five, five), Vec::<U256>::new());
+        assert_eq!(approval_steps(z, five), [five]);
+        assert_eq!(approval_steps(nine, five), [z, five]);
+        // Revoking: only the reset.
+        assert_eq!(approval_steps(nine, z), [z]);
+        assert_eq!(approval_steps(z, z), Vec::<U256>::new());
+    }
+
+    #[test]
+    fn gas_needs_cover_every_leg_on_its_chain() {
+        let g = GasNeeds {
+            buy: usd(3),
+            sell: usd(4),
+            approvals_low: usd(2),
+            approve_high: usd(1),
+            bridge: usd(5),
+        };
+        // Same chain: buy, sell and approvals all paid on the one chain.
+        assert_eq!(g.split(DeviationKind::SameChain), (usd(9), U256::ZERO));
+        // Cross-chain: buy + approvals + bridge on the low chain, sell + its approval on the high chain.
+        assert_eq!(g.split(DeviationKind::CrossChain), (usd(10), usd(5)));
+    }
+
+    #[test]
+    fn refund_counts_only_what_came_back_since_the_start() {
+        let (start, bought) = (U256::from(100u8), U256::from(10u8));
+        // The wallet already held 100: bridged away, nothing back yet → nothing to sell back.
+        assert_eq!(gained(start, U256::from(100u8), bought), U256::ZERO);
+        assert_eq!(gained(start, U256::from(107u8), bought), U256::from(7u8));
+        // Never more than this trade bought.
+        assert_eq!(gained(start, U256::from(150u8), bought), bought);
+        assert_eq!(gained(start, U256::from(90u8), bought), U256::ZERO);
+    }
+
+    #[test]
+    fn an_interrupted_trade_pauses_and_cools_its_asset() {
+        let marker = serde_json::json!({
+            "asset": "UNI", "started_at": "2026-12-22T10:00:00Z",
+            "check": ["allowance UNI → router PancakeSwap v3 (Ethereum)"],
+        })
+        .to_string();
+        let mut gate = Gate::default();
+        let now: Timestamp = "2026-12-22T10:05:00Z".parse().unwrap();
+        let notice = recover_interrupted(&mut gate, &marker, now);
+        assert!(gate.is_paused());
+        let s = ExecutionSettings::default();
+        gate.resume(now);
+        assert!(matches!(
+            gate.check("UNI", now, &s),
+            Err(Closed::Cooling(_))
+        ));
+        assert!(
+            notice.contains("UNI") && notice.contains("2026-12-22T10:00:00Z"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("allowance UNI → router PancakeSwap v3 (Ethereum)"),
+            "{notice}"
+        );
+        assert!(notice.contains("/resume"), "{notice}");
+        // An unreadable marker still pauses.
+        let mut gate = Gate::default();
+        recover_interrupted(&mut gate, "garbage", now);
+        assert!(gate.is_paused());
     }
 
     #[test]
