@@ -115,3 +115,7 @@ See [tasks.md](./tasks.md).
 | 2026-12-25 | Anvil e2e, wallet already holds 50 UNI on Base, LI.FI reports FAILED with no refund | Pass: the 50 UNI are not sold; trade `held`, execution paused, `open_trade.json` kept |
 | 2026-12-25 | Anvil e2e, service killed while the bridge is pending, then restarted | Pass: "⛔ … chưa kết thúc" with the checklist, starts paused (`/status`), the next cycle does not trade |
 | 2026-12-25 | Anvil e2e, source chain stops mining after the LI.FI quote (approve without receipt) | Pass: after 5 min no further transaction (no revoke), trade `held`, paused with the tx link |
+| 2026-12-25 | Remaining review items: all 13 scenarios re-run from the committed harness `crates/dex-spread/e2e/` (realized net recomputed with losses rounded up) | Pass, same numbers as before |
+| 2026-12-25 | Anvil e2e, dry_run with only `WALLET_ADDRESS` + `/status` | Pass: same 🧪 plan as with the key; `/status` lists balances per chain |
+| 2026-12-25 | Anvil e2e, live with only `WALLET_ADDRESS` | Pass: one ⏭ "cần WALLET_PRIVATE_KEY", no transaction |
+| 2026-12-25 | Anvil e2e, failed bridge without refund (loss 1,000 USD > 50) | Pass: ⛔ daily-loss notice right after the trade, as its own message |
