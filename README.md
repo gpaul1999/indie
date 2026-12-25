@@ -79,7 +79,10 @@ thresholds again; there is no deduplication. The thresholds are the scan's `min_
 Each alert that nets a positive estimated profit gets a reply with that **estimated profit of executing
 it** (buy on the cheaper pool, bridge if the chains differ, sell on the dearer pool), built from live
 quotes rather than the spot price; a loss, or an estimate that failed (no quote, no gas price), is not
-sent, to keep the chat to alerts worth acting on:
+sent, to keep the chat to alerts worth acting on. A profitable-looking estimate is checked first: the
+**transfer probe** (a read-only `eth_call`, see Automatic trading) runs on both pools, and a LI.FI answer
+"token … is invalid or in deny list" counts too. A taxed, honeypot or refused token gets one line instead,
+"🚫 … bỏ qua, không giao dịch: …", and is never traded:
 
 - **Swaps, slippage included**: each pool's own QuoterV2 (`quoteExactInputSingle`, the simulation DEX
   interfaces use for "you receive"), for every size in `settings.trade_sizes_usd` (default 10 → 1,000

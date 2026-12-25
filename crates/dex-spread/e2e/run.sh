@@ -6,7 +6,7 @@ watch ""
 for i in $(seq 1 "${WAIT:-240}"); do
   sleep 1
   [ -s "$D/out/trades.jsonl" ] && break
-  grep -q '⏭\|🧪' "$D/telegram.jsonl" 2>/dev/null && { sleep 2; break; }
+  grep -q '⏭\|🧪\|🚫' "$D/telegram.jsonl" 2>/dev/null && { sleep 2; break; }
 done
 [ -n "${CMD:-}" ] && { echo "$CMD" > "$D/cmd"; sleep 6; }
 sleep 8

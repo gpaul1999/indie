@@ -49,4 +49,5 @@ has reviewed spec.md (answers and defaults D1–D13).
   (FR-510); skip / dry-run notices once per alert per `cooldown_secs` (FR-511); `execution.lifi_diamond` in
   config (FR-504/506); losses round up in the realized net (Constitution IV)
 - [X] T522 Commit the anvil e2e harness: `crates/dex-spread/e2e/`
-
+- [X] T523 Transfer probe and LI.FI deny-list check at estimate time (`profit::token_problem`): "🚫 bỏ qua" reply
+  instead of a fake profit for taxed / honeypot / refused tokens (seen live: BABYDOGE BNB → Ethereum)

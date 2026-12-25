@@ -399,7 +399,8 @@ async fn run_watch(args: WatchArgs) -> i32 {
                 );
                 tokio::spawn(async move {
                     let estimate = profit::estimate(&estimates, &d, &native_usd).await;
-                    if estimate.is_profitable() {
+                    // A blocked asset (taxed, honeypot, refused by LI.FI) gets one line saying so.
+                    if estimate.is_profitable() || estimate.blocked.is_some() {
                         let _ = tx.send(notify::Outgoing {
                             cycle: Some(n),
                             text: notify::format_estimate(&d, &estimate),

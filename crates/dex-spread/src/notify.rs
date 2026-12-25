@@ -57,6 +57,9 @@ pub fn format_deviation(d: &Deviation) -> String {
 /// return, with each cost named; a part that could not be priced is said, never counted as zero.
 pub fn format_estimate(d: &Deviation, e: &Estimate) -> String {
     let asset = &d.low.asset_label;
+    if let Some(why) = &e.blocked {
+        return format!("🚫 {asset} · bỏ qua, không giao dịch: {why}");
+    }
     let t = match &e.result {
         Ok(t) => t,
         Err(reason) => return format!("⚠ {asset} · không ước tính được lợi nhuận: {reason}"),
@@ -566,6 +569,7 @@ mod tests {
         Estimate {
             sizes: (100, 100_000),
             result: Ok(t),
+            blocked: None,
         }
     }
 
@@ -652,10 +656,17 @@ mod tests {
         let err = Estimate {
             sizes: (100, 100_000),
             result: Err("Uniswap v3 trên Base chưa có quoter trong config".into()),
+            blocked: None,
         };
         assert_eq!(
             format_estimate(&d, &err),
             "⚠ UNI · không ước tính được lợi nhuận: Uniswap v3 trên Base chưa có quoter trong config"
+        );
+        let mut blocked = estimate(cross_chain_trade(&d));
+        blocked.blocked = Some("UNI trên Base: token bị hụt 10.00% khi chuyển ra từ pool".into());
+        assert_eq!(
+            format_estimate(&d, &blocked),
+            "🚫 UNI · bỏ qua, không giao dịch: UNI trên Base: token bị hụt 10.00% khi chuyển ra từ pool"
         );
     }
 

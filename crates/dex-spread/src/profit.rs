@@ -74,18 +74,22 @@ pub struct Estimate {
     /// Smallest and largest size tried, whole USD.
     pub sizes: (u64, u64),
     pub result: Result<Trade, String>,
+    /// The quotes look profitable but the asset must not be traded: LI.FI refuses it, or the transfer
+    /// probe saw a tax or a blocked transfer. Never profitable, never complete.
+    pub blocked: Option<String>,
 }
 
 impl Estimate {
     /// Worth alerting on: a trade was found and nets more than it costs.
     pub fn is_profitable(&self) -> bool {
-        matches!(&self.result, Ok(t) if t.net_usd > I256::ZERO)
+        self.blocked.is_none() && matches!(&self.result, Ok(t) if t.net_usd > I256::ZERO)
     }
 
     /// Every cost of the best trade was priced: no unpriced gas, and the bridge (if any) was quoted.
     /// Only a complete estimate may be executed (specs/005 FR-502).
     pub fn is_complete(&self) -> bool {
-        matches!(&self.result, Ok(t) if t.notes.is_empty()
+        self.blocked.is_none()
+            && matches!(&self.result, Ok(t) if t.notes.is_empty()
             && matches!(t.bridge, Bridge::NotNeeded | Bridge::Quoted(_)))
     }
 }
@@ -251,10 +255,63 @@ pub async fn estimate(
         .acquire()
         .await
         .expect("semaphore is never closed");
+    let result = best_trade(ctx, d, native_usd).await;
+    let blocked = match &result {
+        Ok(t) => token_problem(&ctx.config, d, t).await,
+        Err(_) => None,
+    };
     Estimate {
         sizes: range,
-        result: best_trade(ctx, d, native_usd).await,
+        result,
+        blocked,
     }
+}
+
+/// Why a profitable-looking trade must not be made (specs/005 D6, run at estimate time so the alert says
+/// so): LI.FI refuses the token, or the transfer probe sees a tax or a blocked transfer on either pool.
+/// A probe that cannot run (RPC error) blocks nothing here; execution probes again and stops on errors.
+async fn token_problem(config: &ScanConfig, d: &Deviation, t: &Trade) -> Option<String> {
+    if let Bridge::Failed(e) = &t.bridge
+        && lifi_denied(e)
+    {
+        return Some(format!(
+            "LI.FI từ chối bridge token này (thường do thuế chuyển hoặc token bị cấm): {e}"
+        ));
+    }
+    if t.net_usd <= I256::ZERO {
+        return None;
+    }
+    let probe = async |v: &VenuePrice, amount: U256| {
+        let chain = &config.chains[&v.chain_key];
+        let r = crate::probe::probe(chain, v.pool, v.asset_token.address, amount).await;
+        (chain, r)
+    };
+    let (low, high) = tokio::join!(
+        probe(&d.low, t.buy.amount_out),
+        probe(&d.high, t.sell.amount_in)
+    );
+    for (v, (chain, r)) in [(&d.low, low), (&d.high, high)] {
+        match r.map(|p| p.verdict()) {
+            Ok(Ok(())) => {}
+            Ok(Err(why)) => {
+                return Some(format!(
+                    "{} trên {}: {why}",
+                    v.asset_token.symbol, chain.name
+                ));
+            }
+            Err(e) => eprintln!(
+                "probe {}: {}",
+                chain.name,
+                short_error(&format!("{e:#}"), chain)
+            ),
+        }
+    }
+    None
+}
+
+/// LI.FI's answer for a token it will not bridge ("Token … is invalid or in deny list").
+fn lifi_denied(error: &str) -> bool {
+    error.contains("deny list") || error.contains("is invalid")
 }
 
 async fn best_trade(
@@ -678,6 +735,7 @@ mod tests {
         let est = Estimate {
             sizes: (1_000, 1_000),
             result: Ok(profit),
+            blocked: None,
         };
         assert!(est.is_profitable());
 
@@ -687,14 +745,41 @@ mod tests {
         let est = Estimate {
             sizes: (1_000, 1_000),
             result: Ok(loss),
+            blocked: None,
         };
         assert!(!est.is_profitable());
 
         let est = Estimate {
             sizes: (1_000, 1_000),
             result: Err("no quote".into()),
+            blocked: None,
         };
         assert!(!est.is_profitable());
+    }
+
+    #[test]
+    fn blocked_estimate_is_neither_profitable_nor_complete() {
+        let low = side("base", "USDC", 6, usd(1));
+        let high = side("ethereum", "WETH", 18, usd(3_000));
+        let buy = swap(U256::from(1_000u64) * e(6), U256::from(165u64) * e(18));
+        let sell = swap(U256::from(165u64) * e(18), U256::from(34u64) * e(16));
+        let profit = value_trade(1_000, buy, sell, &low, &high, Some(usd(3)), Some(usd(2)));
+        let est = Estimate {
+            sizes: (1_000, 1_000),
+            result: Ok(profit),
+            blocked: Some("thuế chuyển".into()),
+        };
+        assert!(!est.is_profitable());
+        assert!(!est.is_complete());
+    }
+
+    #[test]
+    fn lifi_refusing_the_token_is_recognised() {
+        assert!(lifi_denied(
+            "li.quest: HTTP 400 Bad Request: Token 56-0xc748673057861a797275cd8a068abb95a902e8de is invalid or in deny list."
+        ));
+        assert!(!lifi_denied("li.quest: HTTP 429 Too Many Requests"));
+        assert!(!lifi_denied("li.quest: no route"));
     }
 
     #[test]
@@ -707,6 +792,7 @@ mod tests {
         let est = |t: Trade| Estimate {
             sizes: (1_000, 1_000),
             result: Ok(t),
+            blocked: None,
         };
         assert!(est(trade.clone()).is_complete());
         let quote = BridgeQuote {
@@ -730,6 +816,7 @@ mod tests {
         let err = Estimate {
             sizes: (1_000, 1_000),
             result: Err("no quote".into()),
+            blocked: None,
         };
         assert!(!err.is_complete());
     }

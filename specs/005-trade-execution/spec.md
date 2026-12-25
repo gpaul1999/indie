@@ -51,6 +51,9 @@ on-chain step is reported on Telegram. The profit floor is enforced on-chain thr
   also works with only the public env `WALLET_ADDRESS` (watch-only, cannot sign; added 2026-12-25).
 - **FR-502**: Candidates: a 004 estimate that is **complete** (no unpriced cost, bridge quoted or not
   needed) with net ≥ `min_profit_usd`, an asset not cooling down, no trade in progress, execution not paused.
+  Since 2026-12-25 the estimate itself runs the transfer probe on both pools when it looks profitable, and
+  treats LI.FI's "invalid or in deny list" as a red flag: such an asset gets a "🚫 bỏ qua" reply instead of
+  the profit estimate and is never a candidate (execution still probes again at the traded size).
 - **FR-503**: Before any transaction: wallet balances (quote token, native for gas on every chain involved)
   are read; size = min(best size, capital, `max_trade_usd`); both legs are re-quoted at that size, plus the
   bridge for cross-chain; the transfer probe passes; the re-quoted net still ≥ `min_profit_usd`.
@@ -119,3 +122,4 @@ See [tasks.md](./tasks.md).
 | 2026-12-25 | Anvil e2e, dry_run with only `WALLET_ADDRESS` + `/status` | Pass: same 🧪 plan as with the key; `/status` lists balances per chain |
 | 2026-12-25 | Anvil e2e, live with only `WALLET_ADDRESS` | Pass: one ⏭ "cần WALLET_PRIVATE_KEY", no transaction |
 | 2026-12-25 | Anvil e2e, failed bridge without refund (loss 1,000 USD > 50) | Pass: ⛔ daily-loss notice right after the trade, as its own message |
+| 2026-12-25 | Probe at estimate time: anvil e2e tax, honeypot, same, cross | Pass: tax/honeypot get one "🚫 bỏ qua" reply and no 💰 estimate, no trade; same/cross unchanged (+9.35 / +10.66) |
