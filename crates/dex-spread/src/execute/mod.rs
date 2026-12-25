@@ -308,6 +308,7 @@ impl Executor {
             reply_key: None,
             reply_to_key: Some(notify::reply_key(d)),
             buttons,
+            silent: false,
         });
     }
 
@@ -359,6 +360,7 @@ fn plain(text: String) -> Outgoing {
         reply_key: None,
         reply_to_key: None,
         buttons: vec![],
+        silent: false,
     }
 }
 

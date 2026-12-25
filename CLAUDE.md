@@ -122,7 +122,8 @@ and each new session starts with full context in under a minute.
   `--once` flag and `settings.interval_secs` removed; US3 config validation not implemented.
 - 002 multichain-spread-scanner: all code tasks done (US1–US3); live-RPC validation (V1–V9) pending on the
   user's machine — see `specs/002-multichain-spread-scanner/checklists/validation.md`.
-- 003 telegram-watch: `dex-spread watch` done (loop, per-chain streaming of deviations, config reload per cycle,
+- 003 telegram-watch: `dex-spread watch` done (loop, per-chain streaming; since 2026-12-25 only actionable pairs
+  (deviation + estimate in one message) plus a silent "🔍 Vòng quét" line per cycle; config reload per cycle,
   Telegram via env `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`); live run with a real bot pending user (T308).
 - 004 execution-profit: done (T401–T415); live check against real quoters/LI.FI pending user (T416).
 - 005 trade-execution: done (T500–T515, T518), anvil e2e passed; live checks on the VPS pending user (T516–T517).

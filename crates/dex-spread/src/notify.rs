@@ -189,6 +189,26 @@ pub(crate) fn duration(secs: u64) -> String {
 }
 
 /// Start message: chains, venues, interval and every alert threshold (FR-307).
+/// The one message of a pair worth acting on: the deviation, then its profit estimate (or why it is
+/// skipped). Trade messages reply to it.
+pub fn format_opportunity(d: &Deviation, e: &Estimate) -> String {
+    format!("{}\n\n{}", format_deviation(d), format_estimate(d, e))
+}
+
+/// End of a watch cycle, sent silently so the chat shows the job is alive without a profitable pair.
+pub fn format_cycle_done(
+    cycle: u64,
+    chains_ok: usize,
+    chains: usize,
+    deviations: usize,
+    next: jiff::Timestamp,
+) -> String {
+    format!(
+        "🔍 Vòng quét #{cycle} xong · {chains_ok}/{chains} chain · {deviations} cặp lệch giá · vòng sau ~{} UTC",
+        next.strftime("%H:%M")
+    )
+}
+
 pub fn format_startup(config: &ScanConfig) -> String {
     let s = &config.settings;
     let every = if s.watch_interval_secs.is_multiple_of(60) {
@@ -332,12 +352,16 @@ impl Telegram {
         text: &str,
         reply_to_message_id: Option<i64>,
         buttons: &[(String, String)],
+        silent: bool,
     ) -> Result<i64> {
         let mut json = serde_json::json!({
             "chat_id": self.chat_id,
             "text": text,
             "disable_web_page_preview": true,
         });
+        if silent {
+            json["disable_notification"] = true.into();
+        }
         if let Some(id) = reply_to_message_id {
             json["reply_to_message_id"] = id.into();
             json["allow_sending_without_reply"] = true.into();
@@ -400,6 +424,8 @@ pub struct Outgoing {
     pub reply_to_key: Option<String>,
     /// Inline buttons (label, callback data); empty for a plain message.
     pub buttons: Vec<(String, String)>,
+    /// Delivered without a sound or vibration (the per-cycle "still running" line).
+    pub silent: bool,
 }
 
 /// Send queued messages `gap` apart until the channel closes. A deviation message from a cycle older than
@@ -427,14 +453,22 @@ pub async fn run_sender(
                 "⚠ dex-spread: bỏ qua {dropped} tin của vòng quét trước vì gửi không kịp (Telegram ~1 tin/giây). \
                  Vòng mới gửi lại các cặp còn lệch; tăng min_spread_bps hoặc min_tvl_usd để bớt tin."
             );
-            send_logged(&telegram, &notice, None, &[], gap).await;
+            send_logged(&telegram, &notice, None, &[], false, gap).await;
             dropped = 0;
         }
         let reply_to = msg
             .reply_to_key
             .as_deref()
             .and_then(|k| message_ids.get(k).copied());
-        if let Some(id) = send_logged(&telegram, &msg.text, reply_to, &msg.buttons, gap).await
+        if let Some(id) = send_logged(
+            &telegram,
+            &msg.text,
+            reply_to,
+            &msg.buttons,
+            msg.silent,
+            gap,
+        )
+        .await
             && let Some(key) = msg.reply_key
         {
             message_ids.insert(key, id);
@@ -449,9 +483,10 @@ async fn send_logged(
     text: &str,
     reply_to: Option<i64>,
     buttons: &[(String, String)],
+    silent: bool,
     gap: Duration,
 ) -> Option<i64> {
-    let sent = telegram.send(text, reply_to, buttons).await;
+    let sent = telegram.send(text, reply_to, buttons, silent).await;
     if let Err(e) = &sent {
         eprintln!("{e:#}");
     }
@@ -684,7 +719,7 @@ mod tests {
     async fn sends_json_to_bot_endpoint() {
         let (base, server) = mock(vec![(200, r#"{"ok":true,"result":{"message_id":1}}"#)]).await;
         let id = Telegram::new(client(), &base, "123:SECRET", "42")
-            .send("hello", None, &[])
+            .send("hello", None, &[], false)
             .await
             .unwrap();
         assert_eq!(id, 1);
@@ -695,13 +730,46 @@ mod tests {
         assert_eq!(body["chat_id"], "42");
         assert_eq!(body["text"], "hello");
         assert!(body.get("reply_to_message_id").is_none());
+        assert!(body.get("disable_notification").is_none());
+    }
+
+    #[tokio::test]
+    async fn silent_message_asks_telegram_not_to_notify() {
+        let (base, server) = mock(vec![(200, r#"{"ok":true,"result":{"message_id":3}}"#)]).await;
+        Telegram::new(client(), &base, "t", "1")
+            .send("x", None, &[], true)
+            .await
+            .unwrap();
+        let req = &server.await.unwrap()[0];
+        let body: serde_json::Value =
+            serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["disable_notification"], true);
+    }
+
+    #[test]
+    fn opportunity_is_the_deviation_then_its_estimate() {
+        let d = uni_deviation();
+        let e = estimate(cross_chain_trade(&d));
+        assert_eq!(
+            format_opportunity(&d, &e),
+            format!("{}\n\n{}", format_deviation(&d), format_estimate(&d, &e))
+        );
+    }
+
+    #[test]
+    fn cycle_line_says_the_job_is_alive() {
+        let next: jiff::Timestamp = "2026-12-25T10:30:41Z".parse().unwrap();
+        assert_eq!(
+            format_cycle_done(12, 7, 7, 85, next),
+            "🔍 Vòng quét #12 xong · 7/7 chain · 85 cặp lệch giá · vòng sau ~10:30 UTC"
+        );
     }
 
     #[tokio::test]
     async fn send_includes_reply_to_message_id_when_set() {
         let (base, server) = mock(vec![(200, r#"{"ok":true,"result":{"message_id":2}}"#)]).await;
         let id = Telegram::new(client(), &base, "t", "1")
-            .send("x", Some(7), &[])
+            .send("x", Some(7), &[], false)
             .await
             .unwrap();
         assert_eq!(id, 2);
@@ -721,7 +789,7 @@ mod tests {
         .await;
         let started = std::time::Instant::now();
         Telegram::new(client(), &base, "t", "1")
-            .send("x", None, &[])
+            .send("x", None, &[], false)
             .await
             .unwrap();
         assert!(started.elapsed() >= Duration::from_secs(1));
@@ -736,7 +804,7 @@ mod tests {
         )])
         .await;
         let err = Telegram::new(client(), &base, "123:SECRET", "1")
-            .send("x", None, &[])
+            .send("x", None, &[], false)
             .await
             .unwrap_err();
         let text = format!("{err:#}");
@@ -744,7 +812,7 @@ mod tests {
         assert!(!text.contains("SECRET"), "{text}");
         // Connection failure: reqwest errors carry the URL unless stripped.
         let err = Telegram::new(client(), "http://127.0.0.1:9", "123:SECRET", "1")
-            .send("x", None, &[])
+            .send("x", None, &[], false)
             .await
             .unwrap_err();
         assert!(!format!("{err:#}").contains("SECRET"), "{err:#}");
@@ -761,6 +829,7 @@ mod tests {
             reply_key: None,
             reply_to_key: None,
             buttons: vec![],
+            silent: false,
         };
         tx.send(msg(Some(0), "old 1")).unwrap();
         tx.send(msg(Some(0), "old 2")).unwrap();
@@ -805,6 +874,7 @@ mod tests {
             reply_key: Some("UNI".into()),
             reply_to_key: None,
             buttons: vec![],
+            silent: false,
         })
         .unwrap();
         tx.send(Outgoing {
@@ -813,6 +883,7 @@ mod tests {
             reply_key: None,
             reply_to_key: Some("UNI".into()),
             buttons: vec![("Bán ngay".into(), "sell:1".into())],
+            silent: false,
         })
         .unwrap();
         drop(tx);

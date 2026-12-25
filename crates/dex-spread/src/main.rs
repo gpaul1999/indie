@@ -331,6 +331,7 @@ async fn run_watch(args: WatchArgs) -> i32 {
         reply_key: None,
         reply_to_key: None,
         buttons: vec![],
+        silent: false,
     };
 
     let _ = tx.send(always(notify::format_startup(&config)));
@@ -380,16 +381,9 @@ async fn run_watch(args: WatchArgs) -> i32 {
         let estimates = Arc::new(profit::Context::new(config.clone(), lifi.clone()));
         let report = scan::run(&config, &lists, |batch, native_by_chain| {
             for d in &batch {
-                let _ = tx.send(notify::Outgoing {
-                    cycle: Some(n),
-                    text: notify::format_deviation(d),
-                    reply_key: Some(notify::reply_key(d)),
-                    reply_to_key: None,
-                    buttons: vec![],
-                });
-
-                // Profit estimate (specs/004): live quotes, gas and bridge, so it runs in the
-                // background and never delays the alert above; it replies to that alert.
+                // Only pairs worth acting on reach the chat: the profit estimate (specs/004, live
+                // quotes, gas and bridge) runs in the background, and a profitable or blocked pair gets
+                // one message, the deviation with its estimate. Trade messages reply to it.
                 let (estimates, tx, d, native_usd, executor) = (
                     estimates.clone(),
                     tx.clone(),
@@ -399,14 +393,15 @@ async fn run_watch(args: WatchArgs) -> i32 {
                 );
                 tokio::spawn(async move {
                     let estimate = profit::estimate(&estimates, &d, &native_usd).await;
-                    // A blocked asset (taxed, honeypot, refused by LI.FI) gets one line saying so.
+                    // A blocked asset (taxed, honeypot, refused by LI.FI) is shown with why it is skipped.
                     if estimate.is_profitable() || estimate.blocked.is_some() {
                         let _ = tx.send(notify::Outgoing {
                             cycle: Some(n),
-                            text: notify::format_estimate(&d, &estimate),
-                            reply_key: None,
-                            reply_to_key: Some(notify::reply_key(&d)),
+                            text: notify::format_opportunity(&d, &estimate),
+                            reply_key: Some(notify::reply_key(&d)),
+                            reply_to_key: None,
                             buttons: vec![],
+                            silent: false,
                         });
                     }
                     // Execution (specs/005) acts only on complete estimates; it re-checks everything.
@@ -424,7 +419,7 @@ async fn run_watch(args: WatchArgs) -> i32 {
             .filter(|c| c.status == scan::report::ChainStatus::Ok)
             .count();
         eprintln!(
-            "{} cycle done in {}s: {ok}/{} chains ok, {} deviations sent to Telegram",
+            "{} cycle done in {}s: {ok}/{} chains ok, {} deviations estimated",
             scan::report::utc(report.finished_at),
             started.elapsed().as_secs(),
             report.chains.len(),
@@ -438,7 +433,22 @@ async fn run_watch(args: WatchArgs) -> i32 {
         }
 
         let interval = Duration::from_secs(config.settings.watch_interval_secs);
-        tokio::time::sleep(interval.saturating_sub(started.elapsed())).await;
+        let wait = interval.saturating_sub(started.elapsed());
+        // Silent "still running" line: profitable pairs are rare, so the chat shows the job is alive.
+        let next = jiff::Timestamp::now()
+            .checked_add(wait)
+            .unwrap_or_else(|_| jiff::Timestamp::now());
+        let _ = tx.send(notify::Outgoing {
+            silent: true,
+            ..always(notify::format_cycle_done(
+                n,
+                ok,
+                report.chains.len(),
+                report.deviations.len(),
+                next,
+            ))
+        });
+        tokio::time::sleep(wait).await;
         // Pick up config edits without a restart; keep the last valid config on error.
         match load_scan_inputs(&args) {
             Ok((c, l)) => (config, lists) = (c, l),

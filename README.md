@@ -70,16 +70,20 @@ Contracts: [CLI](specs/002-multichain-spread-scanner/contracts/cli-scan.md) ·
 ## Watch job → Telegram
 
 `dex-spread watch` runs the scanner in a loop, every `settings.watch_interval_secs` (default 600 = 10 min),
-and sends **one Telegram message per deviation**. Each message gives the asset, spread %, cross-/same-chain,
-and for both sides chain · DEX · fee, pair, price, TVL, pool address and block. A pair is sent as soon as both
-of its chains have been read, without waiting for the whole scan. Every cycle sends every pair above the
-thresholds again; there is no deduplication. The thresholds are the scan's `min_spread_bps`,
-`min_tvl_usd` and `suspect_spread_bps` (see above — spreads above it are dropped).
+and sends a Telegram message **only for the deviations worth acting on**: one message per pair, the
+deviation (asset, spread %, cross-/same-chain, and for both sides chain · DEX · fee, pair, price, TVL, pool
+address and block) followed by its estimated profit. A pair is estimated as soon as both of its chains have
+been read, without waiting for the whole scan. Every cycle sends every such pair again; there is no
+deduplication. The thresholds are the scan's `min_spread_bps`, `min_tvl_usd` and `suspect_spread_bps`
+(see above — spreads above it are dropped).
 
-Each alert that nets a positive estimated profit gets a reply with that **estimated profit of executing
-it** (buy on the cheaper pool, bridge if the chains differ, sell on the dearer pool), built from live
-quotes rather than the spot price; a loss, or an estimate that failed (no quote, no gas price), is not
-sent, to keep the chat to alerts worth acting on. A profitable-looking estimate is checked first: the
+At the end of each cycle a **silent** line (no sound or vibration) shows the job is alive, since profitable
+pairs are rare: "🔍 Vòng quét #12 xong · 7/7 chain · 85 cặp lệch giá · vòng sau ~10:30 UTC". If it stops
+coming, the job is down or stuck. Estimates still running when the scan ends may arrive after it.
+
+The estimate is the **profit of executing the deviation** (buy on the cheaper pool, bridge if the chains
+differ, sell on the dearer pool), built from live quotes rather than the spot price; a pair whose estimate is
+a loss, or failed (no quote, no gas price), is not sent at all. A profitable-looking estimate is checked first: the
 **transfer probe** (a read-only `eth_call`, see Automatic trading) runs on both pools, and a LI.FI answer
 "token … is invalid or in deny list" counts too. A taxed, honeypot or refused token gets one line instead,
 "🚫 … bỏ qua, không giao dịch: …", and is never traded:
@@ -95,9 +99,8 @@ sent, to keep the chat to alerts worth acting on. A profitable-looking estimate 
   the exact amount bought (`li.quest`, cheapest route); the sell leg is quoted again with what arrives,
   and LI.FI's gas and not-already-deducted fees are subtracted. Optional `LIFI_API_KEY` raises its rate limit.
 
-A cost that cannot be priced is never counted as zero: the reply names it ("⚠ Chưa tính …") and marks the
-result "chưa đủ chi phí". The estimate never delays or changes the alert itself. Quotes are taken at the
-latest block, a few seconds after the alert's block. Details: `specs/004-execution-profit/`.
+A cost that cannot be priced is never counted as zero: the message names it ("⚠ Chưa tính …") and marks the
+result "chưa đủ chi phí". Quotes are taken at the latest block, a few seconds after the deviation's block. Details: `specs/004-execution-profit/`.
 
 1. In Telegram, open **@BotFather** → `/newbot` → copy the token.
 2. Send any message to your new bot, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` in a browser

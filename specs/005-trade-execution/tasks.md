@@ -51,3 +51,5 @@ has reviewed spec.md (answers and defaults D1–D13).
 - [X] T522 Commit the anvil e2e harness: `crates/dex-spread/e2e/`
 - [X] T523 Transfer probe and LI.FI deny-list check at estimate time (`profit::token_problem`): "🚫 bỏ qua" reply
   instead of a fake profit for taxed / honeypot / refused tokens (seen live: BABYDOGE BNB → Ethereum)
+- [X] T524 Watch sends only actionable pairs: one message = deviation + estimate (profitable or 🚫 blocked),
+  trade messages reply to it; silent "🔍 Vòng quét #n xong" line per cycle (`disable_notification`)

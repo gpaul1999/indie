@@ -122,4 +122,5 @@ See [tasks.md](./tasks.md).
 | 2026-12-25 | Anvil e2e, dry_run with only `WALLET_ADDRESS` + `/status` | Pass: same 🧪 plan as with the key; `/status` lists balances per chain |
 | 2026-12-25 | Anvil e2e, live with only `WALLET_ADDRESS` | Pass: one ⏭ "cần WALLET_PRIVATE_KEY", no transaction |
 | 2026-12-25 | Anvil e2e, failed bridge without refund (loss 1,000 USD > 50) | Pass: ⛔ daily-loss notice right after the trade, as its own message |
+| 2026-12-25 | Only actionable pairs + silent cycle line: anvil e2e same, cross, tax, dry | Pass: one 📊 message (deviation + estimate or 🚫), tx messages reply to it, silent 🔍 line each cycle |
 | 2026-12-25 | Probe at estimate time: anvil e2e tax, honeypot, same, cross | Pass: tax/honeypot get one "🚫 bỏ qua" reply and no 💰 estimate, no trade; same/cross unchanged (+9.35 / +10.66) |
