@@ -1,3 +1,4 @@
+mod cex;
 mod config;
 mod dex;
 mod execute;
@@ -336,6 +337,16 @@ async fn run_watch(args: WatchArgs) -> i32 {
 
     let _ = tx.send(always(notify::format_startup(&config)));
 
+    // specs/006: exchange prices, CEX route and DEX↔CEX pairs, observe only. Optional read-only keys
+    // come from env; `CEX_API_URL` only for tests.
+    let cex = (!config.cex.enabled.is_empty()).then(|| {
+        Arc::new(cex::Cex {
+            client: cex::CexClient::new(client.clone(), env("CEX_API_URL"), env),
+            book: Default::default(),
+        })
+    });
+    let mut coins_read: Option<Instant> = None;
+
     // Automatic trading (specs/005): signing needs the one wallet key, read once from env (or `.env`) and
     // never printed. `dry_run` also works watch-only from the public `WALLET_ADDRESS` (FR-501). Without
     // either, `execution.mode` other than "off" only produces a notice.
@@ -377,9 +388,26 @@ async fn run_watch(args: WatchArgs) -> i32 {
         n += 1;
         cycle.store(n, Ordering::Relaxed);
         let started = Instant::now();
+        if let Some(c) = &cex {
+            let refresh = Duration::from_secs(config.cex.refresh_secs);
+            if coins_read.is_none_or(|t| t.elapsed() >= refresh) {
+                c.refresh_coins(&config).await;
+                if coins_read.is_none() {
+                    let book = c.book.read().expect("cex book lock");
+                    let lines = cex::status_lines(&book, &c.client).join("\n");
+                    let _ = tx.send(always(format!("🏦 Dữ liệu sàn (chỉ quan sát):\n{lines}")));
+                }
+                coins_read = Some(Instant::now());
+            }
+            // Prices for the DEX pairs found during this scan.
+            c.refresh_tickers(&config).await;
+        }
         // Gas per chain is read at most once per cycle and shared by the cycle's estimates.
-        let estimates = Arc::new(profit::Context::new(config.clone(), lifi.clone()));
+        let estimates =
+            Arc::new(profit::Context::new(config.clone(), lifi.clone()).with_cex(cex.clone()));
+        let mut native_all = std::collections::BTreeMap::new();
         let report = scan::run(&config, &lists, |batch, native_by_chain| {
+            native_all.clone_from(native_by_chain);
             for d in &batch {
                 // Only pairs worth acting on reach the chat: the profit estimate (specs/004, live
                 // quotes, gas and bridge) runs in the background, and a profitable or blocked pair gets
@@ -425,6 +453,36 @@ async fn run_watch(args: WatchArgs) -> i32 {
             report.chains.len(),
             report.deviations.len()
         );
+        // DEX↔CEX pairs (specs/006 FR-606) on fresh exchange prices, once every chain is read.
+        let mut dex_cex = None;
+        if let Some(c) = &cex {
+            c.refresh_tickers(&config).await;
+            let found = {
+                let book = c.book.read().expect("cex book lock");
+                cex::opportunity::candidates(
+                    &report.venue_prices,
+                    &book,
+                    &config.settings,
+                    &config.cex,
+                )
+            };
+            dex_cex = Some(found.len());
+            let native_all = Arc::new(native_all);
+            for cd in found {
+                let (estimates, tx, native_usd) =
+                    (estimates.clone(), tx.clone(), native_all.clone());
+                tokio::spawn(async move {
+                    let est = profit::estimate_dex_cex(&estimates, &cd, &native_usd).await;
+                    if est.is_profitable() || est.blocked.is_some() {
+                        let taker = estimates.config.cex.taker_fee_bps;
+                        let _ = tx.send(notify::Outgoing {
+                            cycle: Some(n),
+                            ..always(notify::format_dex_cex(&cd, &est, taker))
+                        });
+                    }
+                });
+            }
+        }
         if ok == 0 {
             let _ = tx.send(always(format!(
                 "⚠ dex-spread: không quét được chain nào lúc {} (RPC lỗi?). Job vẫn chạy tiếp.",
@@ -445,6 +503,7 @@ async fn run_watch(args: WatchArgs) -> i32 {
                 ok,
                 report.chains.len(),
                 report.deviations.len(),
+                dex_cex,
                 next,
             ))
         });

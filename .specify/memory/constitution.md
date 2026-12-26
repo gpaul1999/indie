@@ -1,7 +1,7 @@
 <!-- Sync Impact Report
-Version: 1.0.0 → 2.0.0 (MAJOR: principle VI redefined)
-Modified: VI. Read-Only Operation → VI. Guarded Execution (specs/005-trade-execution)
-Templates: no change needed. Follow-up: CLAUDE.md structure line ("read-only") updated.
+Version: 2.0.0 → 2.1.0 (MINOR: principle VI expanded with read-only exchange API keys, specs/006-cex-prices)
+Earlier: 1.0.0 → 2.0.0 (MAJOR: VI. Read-Only Operation → VI. Guarded Execution, specs/005-trade-execution)
+Templates: no change needed. Follow-up: CLAUDE.md structure line updated.
 -->
 # Indie Constitution
 
@@ -59,6 +59,9 @@ Reading public data is the default; transactions are allowed only under these ru
 - Hard limits (max size per trade, daily loss) are enforced in code, and every transaction is reported to the
   operator.
 - RPC URLs that embed API keys MUST come from environment variables, never committed files.
+- Exchange API keys are optional, **read-only**, and come only from env (or the gitignored `.env`); the
+  program calls only market-data and coin-info GET endpoints of an exchange, never an order, transfer or
+  withdrawal endpoint. Keys, signatures and signed URLs never appear in logs, messages, errors or files.
 
 Rationale: execution is the point of the research (specs/005), but a bug must not be able to drain the
 wallet or grant lasting access to it.
@@ -89,4 +92,4 @@ guidance for agents and MUST stay consistent with it.
 - Every plan (`/speckit-plan`) MUST include a constitution check; any violation MUST be justified
   in the plan's complexity tracking or the design changed.
 
-**Version**: 2.0.0 | **Ratified**: 2026-12-16 | **Last Amended**: 2026-12-22
+**Version**: 2.1.0 | **Ratified**: 2026-12-16 | **Last Amended**: 2026-12-26

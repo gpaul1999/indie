@@ -27,6 +27,15 @@ class H(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         with open(OUT, "a") as f:
             f.write(json.dumps({"path": u.path, "query": q}) + "\n")
+        if u.path.endswith("/quote") and mode() == "deny":
+            body = {"message": f"Token {q['fromChain']}-{q['fromToken'].lower()} is invalid or in deny list."}
+            reply = json.dumps(body).encode()
+            self.send_response(400)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+            return
         if u.path.endswith("/quote"):
             to_amount = int(q["fromAmount"]) * 998 // 1000
             body = {"estimate": {"toAmount": str(to_amount), "gasCosts": [{"amountUSD": "0.50"}],

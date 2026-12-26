@@ -186,6 +186,25 @@ factory = "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"
 quoter = "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997"
 router = "0x13f4EA83D0bd40E75C8222255bc855a974568Dd4"
 
+# `watch` CEX prices, CEX route and DEX↔CEX pairs (specs/006-cex-prices), observe only: nothing is ever traded,
+# deposited or withdrawn on an exchange. KuCoin and Gate need no key; Binance, OKX and Bybit (and Gate's withdraw
+# fees) need a READ-ONLY API key in env (BINANCE_API_KEY/_SECRET, OKX_API_KEY/_SECRET/_PASSPHRASE,
+# BYBIT_API_KEY/_SECRET, GATE_API_KEY/_SECRET). `enabled = []` turns it off.
+[cex]
+enabled = ["binance", "okx", "bybit", "kucoin", "gate"]
+min_volume_usd = 50000 # ignore an exchange pair with less 24 h volume
+taker_fee_bps = 10     # spot taker fee, 0.10 %
+max_depth_calls = 30   # order books read per exchange per cycle (DEX↔CEX candidates only)
+refresh_secs = 3600    # coin/network data (contracts, deposit/withdraw status, fees) refresh
+
+# Exchange network names → chain keys. Built-in defaults are used for an exchange without a table here; the log
+# lists the names an exchange uses that are not mapped ("network names not in [cex.networks.…]"). A table here
+# replaces that exchange's defaults, e.g.:
+# [cex.networks.gate]
+# ETH = "ethereum"
+# BSC = "bnb"
+# ARBEVM = "arbitrum"
+
 # `watch` automatic trading (specs/005-trade-execution). "off" = never trade; "dry_run" = every check runs and the
 # planned transactions are reported, nothing is signed; "live" = sign and send (needs env WALLET_PRIVATE_KEY).
 [execution]

@@ -1677,15 +1677,18 @@ version = "0.1.0"
 dependencies = [
  "alloy",
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "comfy-table",
  "csv",
  "dotenvy",
  "futures",
+ "hmac",
  "jiff 1.1.1",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "toml",
 ]

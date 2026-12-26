@@ -11,9 +11,14 @@ use anyhow::{Result, anyhow, bail};
 use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::cex::Market;
+use crate::cex::opportunity::CexDeviation;
 use crate::format::{format_price, format_spread, group_thousands};
-use crate::price::{USD_DECIMALS, UsdPrice};
-use crate::profit::{Bridge, Estimate, Swap, diff_bp100, fill_price_usd, rescale};
+use crate::price::{USD_DECIMALS, UsdPrice, one_usd};
+use crate::profit::{
+    Bridge, CexEstimate, CexRoute, Estimate, Swap, Trade, amount_to_usd, diff_bp100,
+    fill_price_usd, rescale,
+};
 use crate::scan::config::ScanConfig;
 use crate::scan::deviation::{Deviation, DeviationKind};
 use crate::scan::report::{format_usd_adaptive, format_usd_whole, venue_label};
@@ -139,26 +144,210 @@ pub fn format_estimate(d: &Deviation, e: &Estimate) -> String {
     for note in &t.notes {
         m += &format!("⚠ Chưa tính: {note}\n");
     }
-    let (icon, label) = if t.net_usd > I256::ZERO {
+    m += &net_line("", t.net_usd, t.in_usd);
+    if !t.notes.is_empty() || matches!(t.bridge, Bridge::Failed(_)) {
+        m += " · chưa đủ chi phí";
+    }
+    match &e.cex_route {
+        Some(Ok(r)) => m += &route_text(d, t, r),
+        Some(Err(why)) => m += &format!("\n🏦 Qua sàn: {why}"),
+        None => {}
+    }
+    m
+}
+
+/// `✅ Lãi ròng{what}: +30.03 USD (+1.21% vốn)`.
+fn net_line(what: &str, net: I256, in_usd: UsdPrice) -> String {
+    let (icon, label) = if net > I256::ZERO {
         ("✅", "Lãi ròng")
     } else {
         ("📉", "Lỗ ròng")
     };
-    let pct = if t.in_usd.is_zero() {
+    let pct = if in_usd.is_zero() {
         U256::ZERO
     } else {
-        t.net_usd.unsigned_abs() * U256::from(1_000_000u64) / t.in_usd
+        net.unsigned_abs() * U256::from(1_000_000u64) / in_usd
     };
-    let sign = if t.net_usd.is_negative() { "−" } else { "+" };
-    m += &format!(
-        "{icon} {label}: {sign}{} USD ({sign}{} vốn)",
-        money(t.net_usd.unsigned_abs()),
+    let sign = if net.is_negative() { "−" } else { "+" };
+    format!(
+        "{icon} {label}{what}: {sign}{} USD ({sign}{} vốn)",
+        money(net.unsigned_abs()),
         format_spread(Some(pct))
+    )
+}
+
+/// specs/006 FR-605: the route through an exchange, after the LI.FI result.
+fn route_text(d: &Deviation, t: &Trade, r: &CexRoute) -> String {
+    let (low, high) = (&d.low, &d.high);
+    let sym = &high.asset_token.symbol;
+    let confirms = r
+        .confirms
+        .map_or(String::new(), |n| format!(" ({n} xác nhận)"));
+    let fee = match r.fee_units {
+        Some(units) => format!(
+            "phí rút {} {sym} (~{} USD)",
+            amount(units, high.asset_token.decimals),
+            money(amount_to_usd(
+                units,
+                high.asset_token.decimals,
+                high.price_usd
+            ))
+        ),
+        None => "phí rút chưa rõ".into(),
+    };
+    let gas = r.deposit_gas_usd.map_or("chưa tính được".into(), |g| {
+        format!("{} USD", money(g))
+    });
+    let mut m = format!(
+        "\n🏦 Qua sàn {} thay cho cầu (chỉ quan sát): nạp trên {}{confirms} → rút trên {}, {fee}\n",
+        r.exchange.name(),
+        low.chain_name,
+        high.chain_name,
     );
-    if !t.notes.is_empty() || matches!(t.bridge, Bridge::Failed(_)) {
+    m += &format!(
+        "🔴 Bán {}: {} {sym} → {} {} · ⛽ nạp {gas}\n",
+        venue_label(high),
+        amount(r.sell.amount_in, high.asset_token.decimals),
+        amount(r.sell.amount_out, high.quote_token.decimals),
+        high.quote_token.symbol,
+    );
+    m += &net_line(" qua sàn", r.net_usd, t.in_usd);
+    if r.fee_units.is_none() || r.deposit_gas_usd.is_none() || !t.notes.is_empty() {
         m += " · chưa đủ chi phí";
     }
     m
+}
+
+/// specs/006 FR-606: one message for a DEX↔CEX pair: both sides, then the estimate (observe only).
+pub fn format_dex_cex(c: &CexDeviation, e: &CexEstimate, taker_bps: u32) -> String {
+    let (v, m) = (&c.dex, &c.market);
+    let asset = &v.asset_label;
+    let ex = m.exchange().name();
+    let dex = format!(
+        "{} (phí pool)\n  {} @ {} USD · TVL {} USD\n  pool {} · block {}\n",
+        venue_label(v),
+        v.pair,
+        format_usd_adaptive(v.price_usd),
+        format_usd_whole(v.tvl_usd),
+        v.pool,
+        v.block
+    );
+    let volume = m
+        .ticker
+        .volume_usd
+        .times(one_usd(), false)
+        .unwrap_or_default();
+    let cex = format!(
+        "{ex} · {} · bid {} / ask {} USD · KL 24h {} USD\n",
+        m.pair(),
+        format_usd_adaptive(m.bid_usd().unwrap_or_default()),
+        format_usd_adaptive(m.ask_usd().unwrap_or_default()),
+        format_usd_whole(volume)
+    );
+    let (cheap, dear) = if c.dex_cheap {
+        (&dex, &cex)
+    } else {
+        (&cex, &dex)
+    };
+    let mut msg = format!(
+        "📊 {asset} lệch {} · 🏦 DEX↔sàn\n🟢 Rẻ: {cheap}🔴 Đắt: {dear}\n",
+        format_spread(Some(c.spread_bp100))
+    );
+    if let Some(why) = &e.blocked {
+        return msg + &format!("🚫 {asset} · bỏ qua, không giao dịch: {why}");
+    }
+    let t = match &e.result {
+        Ok(t) => t,
+        Err(reason) => {
+            return msg + &format!("⚠ {asset} · không ước tính được lợi nhuận: {reason}");
+        }
+    };
+    let tried = format!(
+        "đã thử {} – {} USD",
+        group_thousands(&e.sizes.0.to_string()),
+        group_thousands(&e.sizes.1.to_string())
+    );
+    let size = group_thousands(&t.size_usd.to_string());
+    msg += &if t.net_usd > I256::ZERO {
+        format!(
+            "💰 {asset} · ước tính DEX↔sàn (chỉ quan sát): lãi nhất ở lệnh {size} USD ({tried})\n"
+        )
+    } else {
+        format!(
+            "📉 {asset} · ước tính DEX↔sàn (chỉ quan sát): không có lãi ({tried}); đỡ lỗ nhất: lệnh {size} USD\n"
+        )
+    };
+    let dec = v.asset_token.decimals;
+    let fee = format_spread(Some(U256::from(taker_bps) * U256::from(100u8)));
+    let sym = &v.asset_token.symbol;
+    let (q, qd) = (&v.quote_token.symbol, v.quote_token.decimals);
+    if c.dex_cheap {
+        let confirms = m
+            .net
+            .confirms
+            .map_or(String::new(), |n| format!(" ({n} xác nhận)"));
+        msg += &format!(
+            "🟢 Mua {}: {} {q} → {} {sym}\n📥 Nạp lên {ex} trên {}{confirms}\n🔴 Bán trên {ex} {}: {} {sym} → {} USD (đã trừ phí taker {fee})\n",
+            venue_label(v),
+            amount(t.swap.amount_in, qd),
+            amount(t.swap.amount_out, dec),
+            v.chain_name,
+            m.pair(),
+            amount(t.units, dec),
+            money(t.out_usd),
+        );
+    } else {
+        let withdraw = match t.fee_units {
+            Some(units) => format!(
+                "phí rút {} {sym} (~{} USD)",
+                amount(units, dec),
+                money(amount_to_usd(units, dec, v.price_usd))
+            ),
+            None => "phí rút chưa rõ".into(),
+        };
+        msg += &format!(
+            "🟢 Mua trên {ex} {}: {} USD → {} {sym} (đã trừ phí taker {fee})\n📤 Rút về {}: {withdraw}\n🔴 Bán {}: {} {sym} → {} {q}\n",
+            m.pair(),
+            group_thousands(&t.size_usd.to_string()),
+            amount(t.units, dec),
+            v.chain_name,
+            venue_label(v),
+            amount(t.swap.amount_in, dec),
+            amount(t.swap.amount_out, qd),
+        );
+    }
+    let what = if c.dex_cheap { "swap + nạp" } else { "swap" };
+    msg += &format!(
+        "⛽ Gas {what} trên {}: {}\n",
+        v.chain_name,
+        t.gas_usd.map_or("chưa tính được".into(), |g| format!(
+            "{} USD",
+            money(g)
+        ))
+    );
+    for note in &t.notes {
+        msg += &format!("⚠ Chưa tính: {note}\n");
+    }
+    msg += &net_line("", t.net_usd, t.in_usd);
+    if !t.notes.is_empty() {
+        msg += " · chưa đủ chi phí";
+    }
+    msg
+}
+
+/// specs/006 FR-604: the asset's price on each exchange (mid of bid/ask), or nothing.
+pub fn cex_line(markets: &[Market]) -> Option<String> {
+    let prices: Vec<String> = markets
+        .iter()
+        .filter_map(|m| {
+            Some(format!(
+                "{} {}",
+                m.exchange().name(),
+                format_usd_adaptive(m.mid_usd()?)
+            ))
+        })
+        .collect();
+    (!prices.is_empty()).then(|| format!("🏦 Giá sàn: {} USD", prices.join(" · ")))
 }
 
 /// Token base units → human amount (same style as prices).
@@ -188,11 +377,11 @@ pub(crate) fn duration(secs: u64) -> String {
     }
 }
 
-/// Start message: chains, venues, interval and every alert threshold (FR-307).
-/// The one message of a pair worth acting on: the deviation, then its profit estimate (or why it is
-/// skipped). Trade messages reply to it.
+/// The one message of a pair worth acting on: the deviation, its CEX prices (specs/006), then its profit
+/// estimate (or why it is skipped). Trade messages reply to it.
 pub fn format_opportunity(d: &Deviation, e: &Estimate) -> String {
-    format!("{}\n\n{}", format_deviation(d), format_estimate(d, e))
+    let cex = cex_line(&e.cex).map_or(String::new(), |l| format!("{l}\n"));
+    format!("{}{cex}\n{}", format_deviation(d), format_estimate(d, e))
 }
 
 /// End of a watch cycle, sent silently so the chat shows the job is alive without a profitable pair.
@@ -201,14 +390,17 @@ pub fn format_cycle_done(
     chains_ok: usize,
     chains: usize,
     deviations: usize,
+    dex_cex: Option<usize>,
     next: jiff::Timestamp,
 ) -> String {
+    let cex = dex_cex.map_or(String::new(), |n| format!(" · {n} cặp DEX↔sàn"));
     format!(
-        "🔍 Vòng quét #{cycle} xong · {chains_ok}/{chains} chain · {deviations} cặp lệch giá · vòng sau ~{} UTC",
+        "🔍 Vòng quét #{cycle} xong · {chains_ok}/{chains} chain · {deviations} cặp lệch giá{cex} · vòng sau ~{} UTC",
         next.strftime("%H:%M")
     )
 }
 
+/// Start message: chains, venues, interval and every alert threshold (FR-307).
 pub fn format_startup(config: &ScanConfig) -> String {
     let s = &config.settings;
     let every = if s.watch_interval_secs.is_multiple_of(60) {
@@ -605,6 +797,8 @@ mod tests {
             sizes: (100, 100_000),
             result: Ok(t),
             blocked: None,
+            cex: vec![],
+            cex_route: None,
         }
     }
 
@@ -692,6 +886,8 @@ mod tests {
             sizes: (100, 100_000),
             result: Err("Uniswap v3 trên Base chưa có quoter trong config".into()),
             blocked: None,
+            cex: vec![],
+            cex_route: None,
         };
         assert_eq!(
             format_estimate(&d, &err),
@@ -752,16 +948,174 @@ mod tests {
         let e = estimate(cross_chain_trade(&d));
         assert_eq!(
             format_opportunity(&d, &e),
-            format!("{}\n\n{}", format_deviation(&d), format_estimate(&d, &e))
+            format!("{}\n{}", format_deviation(&d), format_estimate(&d, &e))
         );
+    }
+
+    fn market(ex: crate::cex::Exchange, bid: &str, ask: &str) -> Market {
+        use crate::cex::book::Dec;
+        Market {
+            ticker: crate::cex::Ticker {
+                coin: "UNI".into(),
+                quote: "USDT".into(),
+                bid: Dec::parse(bid).unwrap(),
+                ask: Dec::parse(ask).unwrap(),
+                volume_usd: Dec::parse("1000000").unwrap(),
+            },
+            net: crate::cex::Network {
+                exchange: ex,
+                coin: "UNI".into(),
+                chain_key: "base".into(),
+                address: Address::ZERO,
+                deposit: true,
+                withdraw: true,
+                fee: None,
+                confirms: Some(12),
+                multiplier: U256::from(1u8),
+            },
+        }
+    }
+
+    #[test]
+    fn cex_price_line_in_the_opportunity() {
+        use crate::cex::Exchange;
+        assert_eq!(cex_line(&[]), None);
+        let markets = vec![
+            market(Exchange::Kucoin, "6.00", "6.02"),
+            market(Exchange::Gate, "6.1", "6.1"),
+        ];
+        assert_eq!(
+            cex_line(&markets).unwrap(),
+            "🏦 Giá sàn: KuCoin 6.01 · Gate 6.10 USD"
+        );
+        let d = uni_deviation();
+        let mut e = estimate(cross_chain_trade(&d));
+        e.cex = markets;
+        assert_eq!(
+            format_opportunity(&d, &e),
+            format!(
+                "{}🏦 Giá sàn: KuCoin 6.01 · Gate 6.10 USD\n\n{}",
+                format_deviation(&d),
+                format_estimate(&d, &e)
+            )
+        );
+    }
+
+    #[test]
+    fn cex_route_follows_the_lifi_result() {
+        use crate::cex::Exchange;
+        let d = uni_deviation();
+        let mut t = cross_chain_trade(&d);
+        t.bridge = Bridge::Failed("li.quest: HTTP 400: Token … is invalid or in deny list.".into());
+        let mut est = estimate(t.clone());
+        // 412.5 UNI bought; 0.5 UNI fee; 412 UNI sold for 2,509.08 USDC.
+        let route = CexRoute {
+            exchange: Exchange::Kucoin,
+            coin: "UNI".into(),
+            confirms: Some(12),
+            fee_units: Some(U256::from(5u8) * e(17)),
+            deposit_gas_usd: Some(cents(1)),
+            sell: swap(U256::from(412u64) * e(18), U256::from(2_509_080_000u64)),
+            out_usd: cents(250_908),
+            net_usd: I256::try_from(cents(3_064)).unwrap(),
+        };
+        est.cex_route = Some(Ok(route.clone()));
+        let m = format_estimate(&d, &est);
+        assert!(
+            m.ends_with(&format!(
+                " · chưa đủ chi phí\n🏦 Qua sàn KuCoin thay cho cầu (chỉ quan sát): nạp trên Base (12 xác nhận) → rút trên Ethereum, phí rút 0.5000 UNI (~{} USD)\n🔴 Bán Ethereum · PancakeSwap v3 · 0.25%: 412.00 UNI → 2,509.08 USDC · ⛽ nạp 0.01 USD\n✅ Lãi ròng qua sàn: +30.64 USD (+{} vốn)",
+                money(amount_to_usd(U256::from(5u8) * e(17), 18, d.high.price_usd)),
+                format_spread(Some(U256::from(3_064u64) * U256::from(1_000_000u64) / U256::from(247_500u64)))
+            )),
+            "{m}"
+        );
+        est.cex_route = Some(Ok(CexRoute {
+            fee_units: None,
+            ..route
+        }));
+        assert!(format_estimate(&d, &est).contains("phí rút chưa rõ"));
+        assert!(format_estimate(&d, &est).ends_with(" · chưa đủ chi phí"));
+        est.cex_route = Some(Err(
+            "không sàn nào đang mở nạp trên Base và rút trên Ethereum".into(),
+        ));
+        assert!(
+            format_estimate(&d, &est).ends_with(
+                "\n🏦 Qua sàn: không sàn nào đang mở nạp trên Base và rút trên Ethereum"
+            )
+        );
+    }
+
+    #[test]
+    fn dex_cex_message_both_directions() {
+        use crate::cex::Exchange;
+        use crate::profit::CexTrade;
+        let d = uni_deviation();
+        let mut m = market(Exchange::Kucoin, "6.10", "6.12");
+        m.net.chain_key = "base".into();
+        let c = CexDeviation {
+            dex: d.low.clone(),
+            market: m,
+            dex_cheap: true,
+            spread_bp100: U256::from(26_936u64),
+        };
+        let t = CexTrade {
+            size_usd: 2_475,
+            swap: swap(e(18), U256::from(4_125u64) * e(17)),
+            units: U256::from(4_125u64) * e(17),
+            fee_units: None,
+            in_usd: cents(247_500),
+            out_usd: cents(251_371),
+            gas_usd: Some(cents(4)),
+            net_usd: I256::try_from(cents(3_867)).unwrap(),
+            notes: vec![],
+        };
+        let est = CexEstimate {
+            sizes: (100, 100_000),
+            result: Ok(t.clone()),
+            blocked: None,
+        };
+        let msg = format_dex_cex(&c, &est, 10);
+        assert_eq!(
+            msg,
+            format!(
+                "📊 UNI lệch 2.69% · 🏦 DEX↔sàn\n🟢 Rẻ: Base · Uniswap v3 · 0.3% (phí pool)\n  UNI/WETH @ 5.94 USD · TVL 238,800 USD\n  pool {} · block 10\n🔴 Đắt: KuCoin · UNI-USDT · bid 6.10 / ask 6.12 USD · KL 24h 1,000,000 USD\n\n💰 UNI · ước tính DEX↔sàn (chỉ quan sát): lãi nhất ở lệnh 2,475 USD (đã thử 100 – 100,000 USD)\n🟢 Mua Base · Uniswap v3 · 0.3%: 1.00 WETH → 412.50 UNI\n📥 Nạp lên KuCoin trên Base (12 xác nhận)\n🔴 Bán trên KuCoin UNI-USDT: 412.50 UNI → 2,513.71 USD (đã trừ phí taker 0.10%)\n⛽ Gas swap + nạp trên Base: 0.04 USD\n✅ Lãi ròng: +38.67 USD (+1.56% vốn)",
+                d.low.pool
+            )
+        );
+        let c = CexDeviation {
+            dex_cheap: false,
+            dex: d.high.clone(),
+            ..c
+        };
+        let est = CexEstimate {
+            result: Ok(CexTrade {
+                notes: vec!["phí rút KuCoin chưa rõ".into()],
+                ..t
+            }),
+            ..est
+        };
+        let msg = format_dex_cex(&c, &est, 10);
+        assert!(msg.contains("🟢 Rẻ: KuCoin · UNI-USDT"), "{msg}");
+        assert!(msg.contains("\n🔴 Đắt: Ethereum · PancakeSwap v3"), "{msg}");
+        assert!(msg.contains("🟢 Mua trên KuCoin UNI-USDT: 2,475 USD → 412.50 UNI (đã trừ phí taker 0.10%)\n📤 Rút về Ethereum: phí rút chưa rõ\n"), "{msg}");
+        assert!(msg.ends_with(" · chưa đủ chi phí"), "{msg}");
+        let blocked = CexEstimate {
+            blocked: Some("UNI trên Ethereum: token bị hụt 5.00% khi chuyển ra từ pool".into()),
+            ..est
+        };
+        assert!(format_dex_cex(&c, &blocked, 10).ends_with("\n\n🚫 UNI · bỏ qua, không giao dịch: UNI trên Ethereum: token bị hụt 5.00% khi chuyển ra từ pool"));
     }
 
     #[test]
     fn cycle_line_says_the_job_is_alive() {
         let next: jiff::Timestamp = "2026-12-25T10:30:41Z".parse().unwrap();
         assert_eq!(
-            format_cycle_done(12, 7, 7, 85, next),
+            format_cycle_done(12, 7, 7, 85, None, next),
             "🔍 Vòng quét #12 xong · 7/7 chain · 85 cặp lệch giá · vòng sau ~10:30 UTC"
+        );
+        assert_eq!(
+            format_cycle_done(12, 7, 7, 85, Some(3), next),
+            "🔍 Vòng quét #12 xong · 7/7 chain · 85 cặp lệch giá · 3 cặp DEX↔sàn · vòng sau ~10:30 UTC"
         );
     }
 

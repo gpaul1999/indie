@@ -11,6 +11,8 @@ use alloy::sol_types::SolCall;
 use anyhow::{Context as _, Result};
 use tokio::sync::{OnceCell, Semaphore};
 
+use crate::cex::opportunity::CexDeviation;
+use crate::cex::{Cex, Exchange, Market, Network, WithdrawFee};
 use crate::dex::IQuoterV2;
 use crate::fees::{self, BridgeQuote, GasContext, Lifi};
 use crate::price::{UsdPrice, one_usd};
@@ -77,12 +79,170 @@ pub struct Estimate {
     /// The quotes look profitable but the asset must not be traded: LI.FI refuses it, or the transfer
     /// probe saw a tax or a blocked transfer. Never profitable, never complete.
     pub blocked: Option<String>,
+    /// specs/006: the asset's spot markets on the exchanges (either chain, one per exchange), for the
+    /// price line.
+    pub cex: Vec<Market>,
+    /// specs/006 D7, cross-chain only: the best route through an exchange instead of LI.FI, or why none
+    /// works; `None` when no exchange lists the token on both chains. Observe only (FR-607).
+    pub cex_route: Option<Result<CexRoute, String>>,
+}
+
+/// Buy on the low pool, deposit to the exchange on the low chain, withdraw on the high chain, sell on
+/// the high pool (specs/006 D7).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CexRoute {
+    pub exchange: Exchange,
+    pub coin: String,
+    /// Deposit confirmations the exchange waits for, when it says.
+    pub confirms: Option<u32>,
+    /// Asset base units (high chain) taken by the withdrawal fee; `None` when the exchange gave no fee.
+    pub fee_units: Option<U256>,
+    /// Gas of the deposit transfer on the low chain; `None` when it could not be priced.
+    pub deposit_gas_usd: Option<UsdPrice>,
+    /// What arrives, sold on the high pool.
+    pub sell: Swap,
+    pub out_usd: UsdPrice,
+    /// `out_usd − in_usd −` buy gas, deposit gas, sell gas (the fee is already out of `sell`).
+    pub net_usd: I256,
+}
+
+/// One size of a DEX↔CEX trade (specs/006 D6), observe only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CexTrade {
+    pub size_usd: u64,
+    /// Quote token → asset on the DEX (DEX cheaper) or asset → quote token (exchange cheaper).
+    pub swap: Swap,
+    /// Asset base units deposited to (DEX cheaper) or bought on (exchange cheaper) the exchange.
+    pub units: U256,
+    /// Withdrawal fee in asset base units (exchange cheaper); `None` when not needed or not known.
+    pub fee_units: Option<U256>,
+    pub in_usd: UsdPrice,
+    pub out_usd: UsdPrice,
+    /// DEX swap gas, plus the deposit transfer when the DEX is cheaper; `None` if not priced.
+    pub gas_usd: Option<UsdPrice>,
+    pub net_usd: I256,
+    /// Costs that could not be counted.
+    pub notes: Vec<String>,
+}
+
+/// Result for one DEX↔CEX candidate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CexEstimate {
+    pub sizes: (u64, u64),
+    pub result: Result<CexTrade, String>,
+    /// The transfer probe saw a tax or a blocked transfer on the DEX pool.
+    pub blocked: Option<String>,
+}
+
+impl CexEstimate {
+    pub fn is_profitable(&self) -> bool {
+        self.blocked.is_none() && matches!(&self.result, Ok(t) if t.net_usd > I256::ZERO)
+    }
+}
+
+/// DEX cheaper: `buy` on the DEX, deposit what it returns, sell into `bids` after the taker fee.
+/// `None` if the book cannot take it.
+pub fn value_dex_to_cex(
+    size_usd: u64,
+    buy: Swap,
+    v: &VenuePrice,
+    bids: &crate::cex::book::Side,
+    unit: U256,
+    taker_bps: u32,
+    gas_usd: Option<UsdPrice>,
+) -> Option<CexTrade> {
+    let sold = crate::cex::book::sell_into(bids, buy.amount_out, unit)?;
+    let out_usd = crate::cex::book::after_fee(sold, taker_bps);
+    let in_usd = amount_to_usd(buy.amount_in, v.quote_token.decimals, v.quote_usd);
+    Some(CexTrade {
+        size_usd,
+        swap: buy,
+        units: buy.amount_out,
+        fee_units: None,
+        in_usd,
+        out_usd,
+        gas_usd,
+        net_usd: net_of(out_usd, in_usd, gas_usd),
+        notes: Vec::new(),
+    })
+}
+
+/// Exchange cheaper: `units` bought for `size_usd`, `fee_units` withdrawn away, the rest sold on the DEX.
+pub fn value_cex_to_dex(
+    size_usd: u64,
+    units: U256,
+    fee_units: Option<U256>,
+    sell: Swap,
+    v: &VenuePrice,
+    gas_usd: Option<UsdPrice>,
+) -> CexTrade {
+    let in_usd = U256::from(size_usd) * one_usd();
+    let out_usd = amount_to_usd(sell.amount_out, v.quote_token.decimals, v.quote_usd);
+    CexTrade {
+        size_usd,
+        swap: sell,
+        units,
+        fee_units,
+        in_usd,
+        out_usd,
+        gas_usd,
+        net_usd: net_of(out_usd, in_usd, gas_usd),
+        notes: Vec::new(),
+    }
+}
+
+/// Gas of one ERC-20 transfer (the deposit to the exchange), a typical upper value.
+pub const DEPOSIT_GAS: u64 = 65_000;
+
+/// Asset base units left after a withdrawal fee of `fee.fixed` coin units (`multiplier` tokens each, of
+/// `decimals`) plus `fee.rate` of the amount, both rounded up. `None` if the fee takes everything.
+pub fn after_withdraw(
+    units: U256,
+    fee: &WithdrawFee,
+    multiplier: U256,
+    decimals: u8,
+) -> Option<U256> {
+    let unit = multiplier.checked_mul(U256::from(10u8).pow(U256::from(decimals)))?;
+    let fixed = fee.fixed.times(unit, true)?;
+    let rate = fee.rate.times(units, true)?;
+    units
+        .checked_sub(fixed.checked_add(rate)?)
+        .filter(|left| !left.is_zero())
+}
+
+/// Value the route: the trade's buy and gas, the deposit gas, and the sell of what arrived.
+pub fn value_route(
+    trade: &Trade,
+    net: &Network,
+    fee_units: Option<U256>,
+    deposit_gas_usd: Option<UsdPrice>,
+    sell: Swap,
+    high: &VenuePrice,
+) -> CexRoute {
+    let out_usd = amount_to_usd(sell.amount_out, high.quote_token.decimals, high.quote_usd);
+    let costs = [trade.gas_low_usd, trade.gas_high_usd, deposit_gas_usd];
+    CexRoute {
+        exchange: net.exchange,
+        coin: net.coin.clone(),
+        confirms: None,
+        fee_units,
+        deposit_gas_usd,
+        sell,
+        out_usd,
+        net_usd: net_of(out_usd, trade.in_usd, costs.into_iter().flatten()),
+    }
 }
 
 impl Estimate {
     /// Worth alerting on: a trade was found and nets more than it costs.
     pub fn is_profitable(&self) -> bool {
-        self.blocked.is_none() && matches!(&self.result, Ok(t) if t.net_usd > I256::ZERO)
+        self.blocked.is_none()
+            && (matches!(&self.result, Ok(t) if t.net_usd > I256::ZERO) || self.route_profitable())
+    }
+
+    /// The CEX route nets more than it costs (specs/006 D7).
+    pub fn route_profitable(&self) -> bool {
+        matches!(&self.cex_route, Some(Ok(r)) if r.net_usd > I256::ZERO)
     }
 
     /// Every cost of the best trade was priced: no unpriced gas, and the bridge (if any) was quoted.
@@ -165,7 +325,7 @@ pub fn value_trade(
         out_usd,
         gas_low_usd,
         gas_high_usd,
-        net_usd: net(out_usd, in_usd, costs),
+        net_usd: net_of(out_usd, in_usd, costs),
         notes: Vec::new(),
     }
 }
@@ -178,7 +338,7 @@ pub fn with_bridge(trade: Trade, quote: BridgeQuote, sell: Swap, high: &VenuePri
     Trade {
         sell,
         out_usd,
-        net_usd: net(out_usd, trade.in_usd, costs.into_iter().flatten()),
+        net_usd: net_of(out_usd, trade.in_usd, costs.into_iter().flatten()),
         bridge: Bridge::Quoted(quote),
         ..trade
     }
@@ -191,7 +351,7 @@ pub fn pick_best(trades: Vec<Trade>) -> Option<Trade> {
         .reduce(|best, t| if t.net_usd > best.net_usd { t } else { best })
 }
 
-fn net(out_usd: UsdPrice, in_usd: UsdPrice, costs: impl IntoIterator<Item = UsdPrice>) -> I256 {
+fn net_of(out_usd: UsdPrice, in_usd: UsdPrice, costs: impl IntoIterator<Item = UsdPrice>) -> I256 {
     costs
         .into_iter()
         .fold(signed(out_usd) - signed(in_usd), |n, c| n - signed(c))
@@ -210,6 +370,8 @@ fn pow10(n: u8) -> U512 {
 pub struct Context {
     pub config: ScanConfig,
     pub lifi: Lifi,
+    /// specs/006: exchange data, when `[cex]` is on.
+    pub cex: Option<std::sync::Arc<Cex>>,
     gas: BTreeMap<String, OnceCell<Result<GasContext, String>>>,
     permits: Semaphore,
 }
@@ -224,9 +386,14 @@ impl Context {
         Self {
             config,
             lifi,
+            cex: None,
             gas,
             permits: Semaphore::new(MAX_CONCURRENT_ESTIMATES),
         }
+    }
+
+    pub fn with_cex(self, cex: Option<std::sync::Arc<Cex>>) -> Self {
+        Self { cex, ..self }
     }
 
     async fn gas(&self, key: &str) -> Result<GasContext, String> {
@@ -256,23 +423,291 @@ pub async fn estimate(
         .await
         .expect("semaphore is never closed");
     let result = best_trade(ctx, d, native_usd).await;
+    let cex_route = match &result {
+        Ok(t) => cex_route(ctx, d, t, native_usd).await,
+        Err(_) => None,
+    };
+    let route_ok = matches!(&cex_route, Some(Ok(r)) if r.net_usd > I256::ZERO);
     let blocked = match &result {
-        Ok(t) => token_problem(&ctx.config, d, t).await,
+        Ok(t) => token_problem(&ctx.config, d, t, route_ok).await,
         Err(_) => None,
     };
     Estimate {
         sizes: range,
         result,
         blocked,
+        cex: cex_markets(ctx, d),
+        cex_route,
     }
+}
+
+/// specs/006 D6: estimate a DEX↔CEX candidate at every size; the order book is read once.
+pub async fn estimate_dex_cex(
+    ctx: &Context,
+    c: &CexDeviation,
+    native_usd: &BTreeMap<String, UsdPrice>,
+) -> CexEstimate {
+    let sizes = &ctx.config.settings.trade_sizes_usd;
+    let range = (sizes[0], sizes[sizes.len() - 1]);
+    let _permit = ctx
+        .permits
+        .acquire()
+        .await
+        .expect("semaphore is never closed");
+    let result = best_cex_trade(ctx, c, native_usd).await;
+    let blocked = match &result {
+        Ok(t) if t.net_usd > I256::ZERO => {
+            let v = &c.dex;
+            let chain = &ctx.config.chains[&v.chain_key];
+            let amount = if c.dex_cheap {
+                t.swap.amount_out
+            } else {
+                t.swap.amount_in
+            };
+            match crate::probe::probe(chain, v.pool, v.asset_token.address, amount).await {
+                Ok(p) => p
+                    .verdict()
+                    .err()
+                    .map(|why| format!("{} trên {}: {why}", v.asset_token.symbol, chain.name)),
+                Err(e) => {
+                    eprintln!(
+                        "probe {}: {}",
+                        chain.name,
+                        short_error(&format!("{e:#}"), chain)
+                    );
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    CexEstimate {
+        sizes: range,
+        result,
+        blocked,
+    }
+}
+
+async fn best_cex_trade(
+    ctx: &Context,
+    c: &CexDeviation,
+    native_usd: &BTreeMap<String, UsdPrice>,
+) -> Result<CexTrade, String> {
+    let cex = ctx.cex.as_ref().ok_or("chưa bật [cex]")?;
+    let v = &c.dex;
+    let (chain, quoter) = side(&ctx.config, v)?;
+    let rpc = provider(chain)?;
+    let settings = &ctx.config.settings;
+    let m = &c.market;
+    let ex = m.exchange();
+    let book = cex
+        .client
+        .book(ex, &m.ticker.coin, &m.ticker.quote)
+        .await
+        .map_err(|e| crate::format::first_line(&format!("{e:#}"), 120))?;
+    let unit = m
+        .net
+        .multiplier
+        .checked_mul(U256::from(10u8).pow(U256::from(v.asset_token.decimals)))
+        .ok_or("tràn số")?;
+    let taker = ctx.config.cex.taker_fee_bps;
+    let mut notes = Vec::new();
+    let gas = ctx.gas(&v.chain_key).await;
+    let native = native_usd.get(&v.chain_key).copied();
+    let deposit_gas = match (&gas, native) {
+        (Ok(g), Some(n)) => fees::tx_gas_usd(DEPOSIT_GAS, g, n, chain.wrapped_native.decimals),
+        _ => None,
+    };
+    let mut trades = Vec::new();
+    if c.dex_cheap {
+        let amounts: Vec<U256> = settings
+            .trade_sizes_usd
+            .iter()
+            .map(|&s| usd_to_amount(s, v.quote_usd, v.quote_token.decimals))
+            .collect::<Option<_>>()
+            .ok_or("giá token báo giá bằng 0")?;
+        let buys = quote(&rpc, quoter, v, true, &amounts, settings)
+            .await
+            .map_err(|e| format!("quote {}: {}", v.chain_name, short_error(&e, chain)))?;
+        for (&size, buy) in settings.trade_sizes_usd.iter().zip(buys) {
+            let Some(buy) = buy else { continue };
+            let swap_gas = gas_usd(&gas, native, chain, buy.pool_gas, &mut notes);
+            let total_gas = swap_gas.zip(deposit_gas).map(|(a, b)| a + b);
+            if let Some(t) = value_dex_to_cex(size, buy, v, &book.bids, unit, taker, total_gas) {
+                trades.push(t);
+            }
+        }
+    } else {
+        let mut bought = Vec::new();
+        for &size in &settings.trade_sizes_usd {
+            let spend = crate::cex::book::after_fee(U256::from(size) * one_usd(), taker);
+            let Some(units) = crate::cex::book::buy_from(&book.asks, spend, unit) else {
+                continue;
+            };
+            let fee_units = match &m.net.fee {
+                Some(fee) => {
+                    match after_withdraw(units, fee, m.net.multiplier, v.asset_token.decimals) {
+                        Some(left) => Some(units - left),
+                        None => continue,
+                    }
+                }
+                None => None,
+            };
+            bought.push((size, units, fee_units));
+        }
+        if m.net.fee.is_none() {
+            notes.push(format!("phí rút {} chưa rõ", ex.name()));
+        }
+        let arrivals: Vec<U256> = bought
+            .iter()
+            .map(|(_, u, f)| *u - f.unwrap_or_default())
+            .collect();
+        let sells = quote(&rpc, quoter, v, false, &arrivals, settings)
+            .await
+            .map_err(|e| format!("quote {}: {}", v.chain_name, short_error(&e, chain)))?;
+        for ((size, units, fee_units), sell) in bought.into_iter().zip(sells) {
+            let Some(sell) = sell else { continue };
+            let swap_gas = gas_usd(&gas, native, chain, sell.pool_gas, &mut notes);
+            trades.push(value_cex_to_dex(size, units, fee_units, sell, v, swap_gas));
+        }
+    }
+    let mut best = trades
+        .into_iter()
+        .reduce(|best, t| if t.net_usd > best.net_usd { t } else { best })
+        .ok_or_else(|| {
+            "sổ lệnh hoặc pool không nhận được cỡ lệnh nào (thiếu thanh khoản)".to_string()
+        })?;
+    if c.dex_cheap && deposit_gas.is_none() {
+        notes.push(format!("gas nạp trên {}", chain.name));
+    }
+    best.notes = notes;
+    Ok(best)
+}
+
+/// The asset's markets on the exchanges, matched on the low or the high chain, one per exchange.
+fn cex_markets(ctx: &Context, d: &Deviation) -> Vec<Market> {
+    let Some(cex) = &ctx.cex else {
+        return Vec::new();
+    };
+    let min = ctx.config.cex.min_volume_usd;
+    let mut out: Vec<Market> = Vec::new();
+    for v in [&d.low, &d.high] {
+        for m in cex.markets(&v.chain_key, v.asset_token.address, min) {
+            if out.iter().all(|o| o.exchange() != m.exchange()) {
+                out.push(m);
+            }
+        }
+    }
+    out.sort_by_key(|m| m.exchange());
+    out
+}
+
+/// specs/006 D7: through each exchange that takes deposits of the asset on the low chain and pays it
+/// out on the high chain, sell what arrives; the best net wins. Only for cross-chain trades that do not
+/// already lose before the bridge.
+async fn cex_route(
+    ctx: &Context,
+    d: &Deviation,
+    t: &Trade,
+    native_usd: &BTreeMap<String, UsdPrice>,
+) -> Option<Result<CexRoute, String>> {
+    let cex = ctx.cex.as_ref()?;
+    if d.kind != DeviationKind::CrossChain || matches!(t.bridge, Bridge::NotAsked) {
+        return None;
+    }
+    let (low, high) = (&d.low, &d.high);
+    let pairs: Vec<(Network, Network)> = cex
+        .networks(&low.chain_key, low.asset_token.address)
+        .into_iter()
+        .filter_map(|n| {
+            let out = cex.network(n.exchange, &n.coin, &high.chain_key)?;
+            (out.address == high.asset_token.address).then_some((n, out))
+        })
+        .collect();
+    if pairs.is_empty() {
+        return None;
+    }
+    let open: Vec<_> = pairs
+        .iter()
+        .filter(|(i, o)| i.deposit && o.withdraw)
+        .collect();
+    if open.is_empty() {
+        return Some(Err(format!(
+            "không sàn nào đang mở nạp trên {} và rút trên {}",
+            low.chain_name, high.chain_name
+        )));
+    }
+    let (high_chain, high_quoter) = side(&ctx.config, high).ok()?;
+    let high_rpc = provider(high_chain).ok()?;
+    let low_chain = &ctx.config.chains[&low.chain_key];
+    let deposit_gas = match (
+        ctx.gas(&low.chain_key).await,
+        native_usd.get(&low.chain_key),
+    ) {
+        (Ok(g), Some(&native)) => {
+            fees::tx_gas_usd(DEPOSIT_GAS, &g, native, low_chain.wrapped_native.decimals)
+        }
+        _ => None,
+    };
+    let bought = rescale(
+        t.buy.amount_out,
+        low.asset_token.decimals,
+        high.asset_token.decimals,
+    );
+    let mut best: Option<CexRoute> = None;
+    let mut why = String::new();
+    for (into, out) in open {
+        let fee_units = match &out.fee {
+            Some(fee) => {
+                match after_withdraw(bought, fee, out.multiplier, high.asset_token.decimals) {
+                    Some(left) => Some(bought - left),
+                    None => {
+                        why = format!("phí rút của {} lớn hơn lượng mua", out.exchange.name());
+                        continue;
+                    }
+                }
+            }
+            None => None,
+        };
+        let arrives = bought - fee_units.unwrap_or_default();
+        match quote_one(
+            &high_rpc,
+            high_quoter,
+            high,
+            false,
+            arrives,
+            &ctx.config.settings,
+        )
+        .await
+        {
+            Ok(Some(sell)) => {
+                let mut r = value_route(t, out, fee_units, deposit_gas, sell, high);
+                r.confirms = into.confirms;
+                if best.as_ref().is_none_or(|b| r.net_usd > b.net_usd) {
+                    best = Some(r);
+                }
+            }
+            Ok(None) => why = format!("pool bán không nhận được {}", high.asset_token.symbol),
+            Err(e) => why = format!("quote sau khi rút: {}", short_error(&e, high_chain)),
+        }
+    }
+    Some(best.ok_or(why))
 }
 
 /// Why a profitable-looking trade must not be made (specs/005 D6, run at estimate time so the alert says
 /// so): LI.FI refuses the token, or the transfer probe sees a tax or a blocked transfer on either pool.
 /// A probe that cannot run (RPC error) blocks nothing here; execution probes again and stops on errors.
-async fn token_problem(config: &ScanConfig, d: &Deviation, t: &Trade) -> Option<String> {
+/// Since specs/006 a LI.FI refusal alone does not block when a CEX route pays (`route_ok`): the probe
+/// decides, since a taxed token also loses on the deposit.
+async fn token_problem(
+    config: &ScanConfig,
+    d: &Deviation,
+    t: &Trade,
+    route_ok: bool,
+) -> Option<String> {
     if let Bridge::Failed(e) = &t.bridge
         && lifi_denied(e)
+        && !route_ok
     {
         return Some(format!(
             "LI.FI từ chối bridge token này (thường do thuế chuyển hoặc token bị cấm): {e}"
@@ -736,6 +1171,8 @@ mod tests {
             sizes: (1_000, 1_000),
             result: Ok(profit),
             blocked: None,
+            cex: vec![],
+            cex_route: None,
         };
         assert!(est.is_profitable());
 
@@ -746,6 +1183,8 @@ mod tests {
             sizes: (1_000, 1_000),
             result: Ok(loss),
             blocked: None,
+            cex: vec![],
+            cex_route: None,
         };
         assert!(!est.is_profitable());
 
@@ -753,6 +1192,8 @@ mod tests {
             sizes: (1_000, 1_000),
             result: Err("no quote".into()),
             blocked: None,
+            cex: vec![],
+            cex_route: None,
         };
         assert!(!est.is_profitable());
     }
@@ -768,9 +1209,161 @@ mod tests {
             sizes: (1_000, 1_000),
             result: Ok(profit),
             blocked: Some("thuế chuyển".into()),
+            cex: vec![],
+            cex_route: None,
         };
         assert!(!est.is_profitable());
         assert!(!est.is_complete());
+    }
+
+    #[test]
+    fn withdrawal_fee_comes_off_the_amount() {
+        use crate::cex::book::Dec;
+        let fee = |fixed: &str, rate: &str| WithdrawFee {
+            fixed: Dec::parse(fixed).unwrap(),
+            rate: Dec::parse(rate).unwrap(),
+        };
+        // 1,000 tokens (9 decimals), fee 1 coin of 10^6 tokens is more than the amount.
+        assert_eq!(
+            after_withdraw(
+                U256::from(1_000u64) * e(9),
+                &fee("1", "0"),
+                U256::from(1_000_000u64),
+                9
+            ),
+            None
+        );
+        // 10 tokens (18 decimals), fee 0.5 coin + 1 % → 10 − 0.5 − 0.1 = 9.4.
+        assert_eq!(
+            after_withdraw(
+                U256::from(10u8) * e(18),
+                &fee("0.5", "0.01"),
+                U256::from(1u8),
+                18
+            ),
+            Some(U256::from(94u8) * e(17))
+        );
+        // Rounding up: a fee of 1 wei-fraction still costs 1 unit.
+        assert_eq!(
+            after_withdraw(
+                U256::from(10u8),
+                &fee("0.0000000000000000001", "0"),
+                U256::from(1u8),
+                18
+            ),
+            Some(U256::from(9u8))
+        );
+    }
+
+    #[test]
+    fn route_is_valued_like_a_trade_and_counts_as_profitable() {
+        let low = side("bnb", "WBNB", 18, usd(600));
+        let high = side("ethereum", "WETH", 18, usd(3_000));
+        let buy = swap(e(18), U256::from(1_000u64) * e(18));
+        let pre_bridge_sell = swap(U256::from(1_000u64) * e(18), U256::from(3u8) * e(17));
+        let trade = Trade {
+            bridge: Bridge::Failed(
+                "li.quest: HTTP 400: Token … is invalid or in deny list.".into(),
+            ),
+            ..value_trade(
+                600,
+                buy,
+                pre_bridge_sell,
+                &low,
+                &high,
+                Some(usd(1)),
+                Some(usd(2)),
+            )
+        };
+        let net = Network {
+            exchange: Exchange::Kucoin,
+            coin: "X".into(),
+            chain_key: "ethereum".into(),
+            address: Address::ZERO,
+            deposit: true,
+            withdraw: true,
+            fee: None,
+            confirms: None,
+            multiplier: U256::from(1u8),
+        };
+        // 990 arrive (10 fee) and sell for 0.25 WETH = 750 USD; 750 − 600 − 1 − 2 − 0.5 = 146.5.
+        let sell = swap(U256::from(990u64) * e(18), U256::from(25u8) * e(16));
+        let r = value_route(
+            &trade,
+            &net,
+            Some(U256::from(10u8) * e(18)),
+            Some(usd(1) / U256::from(2u8)),
+            sell,
+            &high,
+        );
+        assert_eq!(r.out_usd, usd(750));
+        assert_eq!(
+            r.net_usd,
+            I256::try_from(usd(146) + usd(1) / U256::from(2u8)).unwrap()
+        );
+        let mut est = Estimate {
+            sizes: (600, 600),
+            result: Ok(Trade {
+                net_usd: I256::try_from(-1).unwrap(),
+                ..trade
+            }),
+            blocked: None,
+            cex: vec![],
+            cex_route: Some(Ok(r)),
+        };
+        assert!(est.is_profitable(), "the route pays");
+        assert!(!est.is_complete(), "execution never uses the route");
+        est.blocked = Some("thuế".into());
+        assert!(!est.is_profitable());
+    }
+
+    #[test]
+    fn dex_cex_trades_in_both_directions() {
+        use crate::cex::book::Dec;
+        let d = |s: &str| Dec::parse(s).unwrap();
+        let v = side("base", "USDC", 6, usd(1));
+        let unit = e(18);
+        // DEX cheaper: 1,000 USDC → 172 UNI; bids 6.00 × 100, 5.90 × 100 → 600 + 424.8 = 1,024.8; fee 0.1 %.
+        let buy = swap(U256::from(1_000u64) * e(6), U256::from(172u64) * e(18));
+        let bids = vec![(d("6.00"), d("100")), (d("5.90"), d("100"))];
+        let t = value_dex_to_cex(1_000, buy, &v, &bids, unit, 10, Some(usd(1))).unwrap();
+        assert_eq!(t.in_usd, usd(1_000));
+        // 1,024.8 × 0.999 = 1,023.7752.
+        assert_eq!(t.out_usd, U256::from(10_237_752u64) * e(14));
+        assert_eq!(
+            t.net_usd,
+            I256::try_from(U256::from(227_752u64) * e(14)).unwrap()
+        );
+        assert_eq!(
+            value_dex_to_cex(1_000, buy, &v, &bids[..1].to_vec(), unit, 10, None),
+            None,
+            "book too thin"
+        );
+
+        // Exchange cheaper: 170 UNI bought, 1 UNI fee, 169 sold for 1,030 USDC; gas 2 → net 28.
+        let sell = swap(U256::from(169u64) * e(18), U256::from(1_030u64) * e(6));
+        let t = value_cex_to_dex(
+            1_000,
+            U256::from(170u64) * e(18),
+            Some(e(18)),
+            sell,
+            &v,
+            Some(usd(2)),
+        );
+        assert_eq!(t.net_usd, I256::try_from(usd(28)).unwrap());
+        let est = CexEstimate {
+            sizes: (10, 1_000),
+            result: Ok(t),
+            blocked: None,
+        };
+        assert!(est.is_profitable());
+        assert!(
+            !CexEstimate {
+                blocked: Some("x".into()),
+                ..est
+            }
+            .is_profitable()
+        );
     }
 
     #[test]
@@ -793,6 +1386,8 @@ mod tests {
             sizes: (1_000, 1_000),
             result: Ok(t),
             blocked: None,
+            cex: vec![],
+            cex_route: None,
         };
         assert!(est(trade.clone()).is_complete());
         let quote = BridgeQuote {
@@ -817,6 +1412,8 @@ mod tests {
             sizes: (1_000, 1_000),
             result: Err("no quote".into()),
             blocked: None,
+            cex: vec![],
+            cex_route: None,
         };
         assert!(!err.is_complete());
     }

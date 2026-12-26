@@ -80,7 +80,7 @@ and each new session starts with full context in under a minute.
 # Project memory
 
 ## Stack
-- **Language: Rust** (stable toolchain, edition 2024), Cargo workspace (`crates/*`). alloy 2.8 (`signer-local` only for 005 execution), tokio, clap, comfy-table, csv, serde_json, jiff.
+- **Language: Rust** (stable toolchain, edition 2024), Cargo workspace (`crates/*`). alloy 2.8 (`signer-local` only for 005 execution), tokio, clap, comfy-table, csv, serde_json, jiff; hmac/sha2/base64 for 006 exchange request signing.
 - Base rules & skill catalog: https://github.com/gpaul1999/base-project-require-skills (guidelines above are copied from its `CLAUDE.md`).
 
 ## Structure
@@ -110,7 +110,13 @@ and each new session starts with full context in under a minute.
     `run.rs` (one trade: checks before it, balances, report), `steps.rs` (wrap, exact approvals, router
     `multicall(deadline,[exactInputSingle])`, LI.FI bridge + `/status`, ask flow with Telegram buttons, sell-back),
     `text.rs` (messages). LI.FI tx quote/status in `fees.rs`.
-  - `e2e/` — anvil e2e harness for 005 (mock contracts, seed, mock LI.FI/Telegram, `run.sh`, see its README).
+  - feature 006 CEX prices (`[cex]` in scan.toml, observe only): `src/cex/` — `mod.rs` (`Exchange`, `CexBook`
+    matching by (network → chain, contract), `Cex` refresh of coins hourly / tickers per cycle, status lines),
+    `exchanges.rs` (paths + pure parsers of the five APIs), `client.rs` (HTTP, signed GETs with optional read-only
+    keys from env, never logged), `book.rs` (exact decimals, multiplier, order-book walk, fees), `parse.rs`,
+    `opportunity.rs` (DEX↔CEX candidates). `profit.rs`: `CexRoute` (cross-chain via an exchange) and
+    `estimate_dex_cex`; `notify.rs`: price line, route section, `format_dex_cex`.
+  - `e2e/` — anvil e2e harness for 005/006 (mock contracts, seed, mock LI.FI/Telegram/exchanges, `run.sh`, see its README).
 - `deploy/dex-spread-watch.service` — systemd unit for `dex-spread watch`.
 - `.env.example` — template for `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`/`RPC_URL_<CHAIN>`; copy to `.env`
   (gitignored) — `watch`/`scan` load it via `dotenvy` before reading env vars.
@@ -127,6 +133,8 @@ and each new session starts with full context in under a minute.
   Telegram via env `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`); live run with a real bot pending user (T308).
 - 004 execution-profit: done (T401–T415); live check against real quoters/LI.FI pending user (T416).
 - 005 trade-execution: done (T500–T515, T518), anvil e2e passed; live checks on the VPS pending user (T516–T517).
+- 006 cex-prices: done (T601–T614), anvil e2e with a mock exchange passed; live check on the VPS pending user
+  (T615: exchange reachability, network-name tables, OKX fields — research §7).
 
 ## Known issues
 - The cloud container's proxy blocks the public RPC hosts; live runs happen locally or with `RPC_URL_<CHAIN>`.

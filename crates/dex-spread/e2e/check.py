@@ -63,8 +63,34 @@ leak = []
 for root, _, files in os.walk(d):
     for f in files:
         text = open(os.path.join(root, f), errors="replace").read()
-        for secret in (KEY, KEY[:16], "BOTSECRET", "apikey=SECRET", "SENDSECRET"):
+        for secret in (KEY, KEY[:16], "BOTSECRET", "apikey=SECRET", "SENDSECRET", "BINSECRET"):
             if secret in text and not f.endswith(".toml") and f not in ("press",):
                 leak.append((f, secret))
 check(not leak, f"no key / token / rpc secret in any output {leak}")
+# specs/006: exchange data on every run; KuCoin's prices per CEX_MODE.
+cex_mode = open(f"{d}/cex_mode").read().strip() if os.path.exists(f"{d}/cex_mode") else ""
+status = [t for t in texts if t.startswith("🏦 Dữ liệu sàn")]
+check(status and "✓ Binance: 0 mạng" in status[0] and "✗ OKX: tắt, cần API key chỉ đọc" in status[0],
+      "exchange status notice (Binance with key, OKX without)")
+reqs = [json.loads(l) for l in open(f"{d}/cex.jsonl")] if os.path.exists(f"{d}/cex.jsonl") else []
+signed = [r for r in reqs if r["path"].startswith("/sapi/v1/capital/config/getall?")]
+check(signed and "signature=" in signed[0]["path"] and {k.lower(): v for k, v in signed[0]["headers"].items()}.get("x-mbx-apikey") == "BINKEY",
+      "Binance coin data is a signed GET with the key header")
+check(not any("/api/v5/asset/currencies" in r["path"] for r in reqs), "no OKX signed call without a key")
+check(any("cặp DEX↔sàn" in t for t in texts), "cycle line counts DEX↔CEX pairs")
+if cex_mode:
+    err = open(f"{d}/watch.err").read()
+    check("network names not in [cex.networks.kucoin]" in err and "linea" in err, "unknown network names logged")
+    check(any("🏦 Giá sàn: KuCoin" in t for t in texts) or cex_mode != "route", "KuCoin price line in the DEX pair message")
+    want = {"route": "🏦 Qua sàn KuCoin thay cho cầu (chỉ quan sát): nạp trên Base (10 xác nhận) → rút trên Ethereum, phí rút 0.5000 UNI",
+            "dexcex_a": "📥 Nạp lên KuCoin trên Ethereum (12 xác nhận)",
+            "dexcex_b": "📤 Rút về Ethereum: phí rút 0.5000 UNI"}[cex_mode]
+    hits = [t for t in texts if want in t]
+    check(hits, f"{cex_mode}: message with '{want}'")
+    if cex_mode == "route":
+        check(hits and "✅ Lãi ròng qua sàn" in hits[0] and not any(t.startswith("🚫") or "\n🚫" in t for t in texts),
+              "route profitable, LI.FI refusal alone does not block")
+        check(not os.path.exists(journal), "executor does not trade the CEX route")
+    else:
+        check(hits and "🏦 DEX↔sàn" in hits[0] and "💰 UNI · ước tính DEX↔sàn (chỉ quan sát)" in hits[0], "DEX↔CEX estimate sent")
 print("ALL PASS" if ok else "SOME FAILED")

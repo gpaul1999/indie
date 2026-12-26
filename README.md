@@ -138,6 +138,39 @@ environment wins over `.env`.
   (install steps at its top; it restarts on failure and after reboots). On a laptop, run it in `tmux`/`screen`;
   it stops while the laptop sleeps.
 
+## Exchange prices and DEX↔CEX pairs (`watch`, specs/006)
+
+`watch` also reads five centralized exchanges (Binance, OKX, Bybit, KuCoin, Gate), **observe only**: it never
+places an order, deposits or withdraws there, and the automatic trading below never uses these estimates.
+
+- **Matching**: a token matches an exchange coin only by its **contract address on a network** the exchange
+  lists, never by ticker (tickers collide and get renamed, e.g. Binance's `1MBABYDOGE` = 10^6 BABYDOGE). Each
+  exchange names networks its own way; `[cex.networks.<exchange>]` in scan.toml maps them to chain keys
+  (built-in guesses otherwise). Names an exchange uses that are not mapped are logged once per refresh:
+  "network names not in [cex.networks.kucoin] …". Add the ones that are our chains.
+- **Keys**: KuCoin and Gate need none. Binance, OKX and Bybit publish contracts and withdrawal fees only to a
+  signed call, so they are used only with a **read-only** API key in `.env` (`BINANCE_API_KEY`/`_SECRET`,
+  `OKX_API_KEY`/`_SECRET`/`_PASSPHRASE`, `BYBIT_API_KEY`/`_SECRET`); `GATE_API_KEY`/`_SECRET` adds Gate's
+  withdrawal fees. When creating the key on the exchange, enable **reading only**: no trading, no withdrawals.
+  The program only calls market-data and coin-info GET endpoints; keys and signatures are never logged.
+  After the first coin refresh, one message lists each exchange: "✓ KuCoin: N mạng token khớp" or why it is off.
+- **What you see**:
+  - every DEX pair message gets `🏦 Giá sàn: KuCoin … · Gate … USD` (mid of bid/ask);
+  - a cross-chain pair also gets **"🏦 Qua sàn …"**: buy on the cheap DEX, deposit to the exchange on that chain,
+    withdraw on the dear chain (withdrawal fee, deposit confirmations, deposit gas), sell on the dear DEX.
+    A pair is sent if the LI.FI estimate or this route pays. LI.FI's "deny list" no longer blocks on its own;
+    the transfer probe decides (a taxed token also loses on the deposit);
+  - **DEX↔CEX pairs**: after each scan, per token and exchange, the deepest DEX pool is compared with the
+    exchange's bid (DEX cheaper: buy on the DEX, deposit, sell on the exchange) or ask (exchange cheaper: buy
+    there, withdraw, sell on the DEX), with the same `min_spread_bps` / `suspect_spread_bps`. Candidates are
+    estimated with QuoterV2 on the DEX side and the exchange's order book (taker fee `taker_fee_bps`), and sent
+    only when profitable or blocked by the probe. The cycle line counts them ("· N cặp DEX↔sàn").
+- **Settings** (`[cex]`): `enabled` (`[]` = off), `min_volume_usd` (ignore thin exchange pairs),
+  `taker_fee_bps`, `max_depth_calls` (order books per exchange per cycle), `refresh_secs` (coin data refresh).
+  Withdrawal fees given as a minimum plus a rate are added (an upper bound). Not modelled: price moves during
+  the transfer time.
+- `CEX_API_URL` (tests only) replaces every exchange host.
+
 ## Automatic trading (`watch`, specs/005)
 
 `watch` can execute the alerts whose estimate is **complete** (every cost priced, bridge quoted or not

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use alloy::primitives::Address;
 use serde::Deserialize;
 
+use crate::cex::Exchange;
 use crate::config::{Token, Venue};
 
 const DEFAULT_TOML: &str = include_str!("../../config/scan.toml");
@@ -21,6 +22,54 @@ pub struct ScanConfig {
     /// `watch` automatic trading (specs/005); off unless set.
     #[serde(default)]
     pub execution: ExecutionSettings,
+    /// `watch` CEX prices, CEX route and DEX↔CEX opportunities (specs/006).
+    #[serde(default)]
+    pub cex: CexSettings,
+}
+
+/// specs/006 spec.md "Defaults chosen" D1–D10.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CexSettings {
+    /// Exchanges read; `[]` turns the feature off.
+    pub enabled: Vec<Exchange>,
+    /// A CEX pair with less 24 h volume (quote side, whole USD) is ignored.
+    pub min_volume_usd: u64,
+    /// Spot taker fee, basis points.
+    pub taker_fee_bps: u32,
+    /// Order books read per exchange per cycle (candidates only).
+    pub max_depth_calls: usize,
+    /// Seconds between refreshes of coin/network data.
+    pub refresh_secs: u64,
+    /// Per exchange: network name as the exchange writes it → chain key. An exchange without a table
+    /// uses `Exchange::default_networks`.
+    pub networks: BTreeMap<Exchange, BTreeMap<String, String>>,
+}
+
+impl Default for CexSettings {
+    fn default() -> Self {
+        Self {
+            enabled: Exchange::ALL.to_vec(),
+            min_volume_usd: 50_000,
+            taker_fee_bps: 10,
+            max_depth_calls: 30,
+            refresh_secs: 3_600,
+            networks: BTreeMap::new(),
+        }
+    }
+}
+
+impl CexSettings {
+    /// Network name → chain key for `exchange`: its scan.toml table, else the built-in defaults.
+    pub fn network_table(&self, exchange: Exchange) -> BTreeMap<String, String> {
+        self.networks.get(&exchange).cloned().unwrap_or_else(|| {
+            exchange
+                .default_networks()
+                .iter()
+                .map(|(n, c)| (n.to_string(), c.to_string()))
+                .collect()
+        })
+    }
 }
 
 /// specs/005 spec.md "Defaults chosen" D1–D13.
@@ -365,6 +414,23 @@ impl ScanConfig {
             "execution.bridge_timeout_secs",
             "must be ≥ 60",
         )?;
+        let x = &self.cex;
+        check(
+            x.taker_fee_bps <= 1_000,
+            "cex.taker_fee_bps",
+            "must be ≤ 1000 (10 %)",
+        )?;
+        check(x.refresh_secs >= 60, "cex.refresh_secs", "must be ≥ 60")?;
+        check(x.max_depth_calls >= 1, "cex.max_depth_calls", "must be ≥ 1")?;
+        for (exchange, table) in &x.networks {
+            for (network, chain) in table {
+                check(
+                    self.chains.contains_key(chain),
+                    &format!("cex.networks.{}.{network}", exchange.key()),
+                    &format!("unknown chain \"{chain}\""),
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -501,6 +567,63 @@ mod tests {
         );
         assert!(
             ScanConfig::from_toml("chains = {}\nvenues = []\n[execution]\nmax_trade = 1").is_err()
+        );
+    }
+
+    #[test]
+    fn cex_settings_default_and_parse() {
+        let c = ScanConfig::from_toml("chains = {}\nvenues = []").unwrap();
+        assert_eq!(c.cex.enabled, Exchange::ALL);
+        assert_eq!(
+            (
+                c.cex.min_volume_usd,
+                c.cex.taker_fee_bps,
+                c.cex.max_depth_calls,
+                c.cex.refresh_secs
+            ),
+            (50_000, 10, 30, 3_600)
+        );
+        assert_eq!(
+            c.cex.network_table(Exchange::Binance)["BSC"],
+            "bnb",
+            "built-in table"
+        );
+        let c = ScanConfig::from_toml(
+            "chains = {}\nvenues = []\n[cex]\nenabled = [\"kucoin\"]\n[cex.networks.kucoin]\nbep20 = \"bnb\"",
+        )
+        .unwrap();
+        assert_eq!(c.cex.enabled, [Exchange::Kucoin]);
+        let table = c.cex.network_table(Exchange::Kucoin);
+        assert_eq!(
+            table.len(),
+            1,
+            "a scan.toml table replaces the built-in one"
+        );
+        assert_eq!(table["bep20"], "bnb");
+        assert!(
+            ScanConfig::from_toml("chains = {}\nvenues = []\n[cex]\nenabled = [\"ftx\"]").is_err()
+        );
+    }
+
+    #[test]
+    fn cex_rules() {
+        assert_eq!(
+            err_path(|c| c.cex.taker_fee_bps = 1_001),
+            "cex.taker_fee_bps"
+        );
+        assert_eq!(err_path(|c| c.cex.refresh_secs = 59), "cex.refresh_secs");
+        assert_eq!(
+            err_path(|c| c.cex.max_depth_calls = 0),
+            "cex.max_depth_calls"
+        );
+        assert_eq!(
+            err_path(|c| {
+                c.cex.networks.insert(
+                    Exchange::Gate,
+                    [("BSC".to_string(), "bsc".to_string())].into(),
+                );
+            }),
+            "cex.networks.gate.BSC"
         );
     }
 

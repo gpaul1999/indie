@@ -1,6 +1,6 @@
 # Feature 006: CEX prices, CEX route and DEX↔CEX opportunities
 
-**Status**: planned, awaiting user review · **Builds on**: 003, 004, 005 · **Date**: 2026-12-26 ·
+**Status**: implemented 2026-12-26 (approved by user "Duyệt, code 006"); live check pending (V601–V602) · **Builds on**: 003, 004, 005 · **Date**: 2026-12-26 ·
 **Research**: [docs/research/2026-12-cex-apis.md](../../docs/research/2026-12-cex-apis.md)
 
 ## Goal
@@ -66,3 +66,18 @@ ever made on an exchange, and the 005 executor never acts on a CEX estimate.
 ## Out of scope (v1)
 Orders, deposits or withdrawals on exchanges; futures/perp prices; non-USD quote pairs (BTC, ETH); funding
 rates; a price-move model for the transfer time; exchanges beyond the five.
+
+## Decided during implementation (2026-12-26)
+- DEX↔CEX candidates compare the DEX price with the exchange's **executable** side (bid when the DEX is cheaper,
+  ask when the exchange is), not the mid: fewer false candidates. The price line shows the mid.
+- Binance tickers come from `/api/v3/ticker/24hr` (weight 80, has the volume) on `data-api.binance.vision`.
+- Withdrawal fee "minimum + rate" (KuCoin, Bybit, Gate) is taken as the sum: an upper bound.
+- Tickers are read twice per cycle: before the scan (DEX pair price lines) and after it (DEX↔CEX).
+
+## Validation log
+| Date | Check | Result |
+|---|---|---|
+| 2026-12-26 | Unit tests (parsers, signing vs Binance docs example and independent HMACs, matching, book walk, fees, messages) | 177 pass (whole crate) |
+| 2026-12-26 | Anvil e2e `route` (LI.FI deny, KuCoin route) | Pass: route +8.49 USD shown, not blocked, no trade |
+| 2026-12-26 | Anvil e2e `dexcex_a` / `dexcex_b` | Pass: +43.39 USD (buy DEX, sell KuCoin) / +77.20 USD (buy KuCoin, withdraw 0.5 UNI, sell DEX) |
+| 2026-12-26 | 005 regression e2e same, cross, tax, trap, dry with exchanges on | Pass: +9.35 / +10.66 / blocked / −26.82 sold back / dry-run plan |

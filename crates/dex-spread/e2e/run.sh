@@ -11,4 +11,4 @@ done
 [ -n "${CMD:-}" ] && { echo "$CMD" > "$D/cmd"; sleep 6; }
 sleep 8
 python3 -I "$E/check.py" check "$D"
-kill $W $L $T $A1 $A2 2>/dev/null; wait 2>/dev/null
+kill $W $L $T $X $A1 $A2 2>/dev/null; wait 2>/dev/null
